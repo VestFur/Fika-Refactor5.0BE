@@ -2,6 +2,7 @@ using System;
 using EFT;
 using EFT.CameraControl;
 using UnityEngine;
+using Il2CppObject = Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase;
 
 namespace Fika.Core.Main.Utils;
 
@@ -42,14 +43,17 @@ internal static class NvgDiagnostics
                 return;
             }
 
-            var zBlur = cameraManager.NightVisionZBlur;
+            // 1.3.5: ICameraManager.NightVisionZBlur 已移除。该组件现在由 NightVision 自身持有
+            // （NightVision.Construct(NightVisionZBlur) 写入私有字段 _nightVisionZBlur），
+            // 而 NightVision 也从 ICameraManager 移到了 IEffectsController（返回接口 INightVision）。
+            var nightVision = ((Il2CppObject)cameraManager.EffectsController?.NightVision)?.TryCast<BSG.CameraEffects.NightVision>();
+            var zBlur = nightVision?._nightVisionZBlur;
             if (zBlur == null || !zBlur.IsApplied)
             {
                 return;
             }
 
-            var nightVision = cameraManager.NightVision;
-            if (nightVision == null || nightVision.On || nightVision.InProcessSwitching)
+            if (nightVision.On || nightVision.InProcessSwitching)
             {
                 return;
             }

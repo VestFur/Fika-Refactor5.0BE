@@ -59,6 +59,7 @@ public static class FikaUIGlobals
         {
             text = obj.AddComponent<TextMeshProUGUI>();
         }
+        FikaFontRepair.RepairHierarchy(text.gameObject);
         text.horizontalAlignment = HorizontalAlignmentOptions.Center;
         text.verticalAlignment = VerticalAlignmentOptions.Bottom;
         text.margin = margin == default ? new Vector4(0f, 0f, 0f, -350f) : margin;

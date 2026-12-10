@@ -1324,7 +1324,8 @@ public class FikaPlayer : LocalPlayer
             var value = list[i];
             QuestController.CheckKillConditionCounter(value, playerProfileId, targetEquipment.ToNativeList(), damage.Weapon,
                             bodyPart, Location, distance, role.ToStringNoBox(), CurrentHour, enemyEffects,
-                            killer.HealthController.BodyPartEffects, zoneIds.ToNativeList(), killer.HealthController.ActiveBuffsNames());
+                            killer.HealthController.BodyPartEffects, zoneIds.ToNativeList(), killer.HealthController.ActiveBuffsNames(),
+                            new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStringArray(0));
         }
     }
 
@@ -1517,7 +1518,9 @@ public class FikaPlayer : LocalPlayer
     public override void ExecuteInteraction(WorldInteractiveObject door, InteractionResult interactionResult)
     {
         global::Fika.Core.Main.Utils.NativeBaseCalls.Call103(this, door, interactionResult);
-        if (!door.ForceLocalInteraction)
+        // EFT 1.3.5.48982: WorldInteractiveObject.ForceLocalInteraction 已被移除（interop 里搜不到该成员，
+        // 基类 InteractableObject 也没有），没有等价的公开成员（RequiresServerMotionStart 是 protected 且语义相反），
+        // 这里退化为"所有门都复制交互包"。
         {
             CommonPacket.Type = ECommonSubPacketType.WorldInteraction;
             CommonPacket.SubPacket = WorldInteractionPacket.FromValue(door.Id, interactionResult.InteractionType,

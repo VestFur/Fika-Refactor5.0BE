@@ -31,6 +31,7 @@ public static class PingFactory
     {
         var prefab = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.Ping);
         var pingGameObject = UnityEngine.Object.Instantiate(prefab);
+        FikaFontRepair.RepairHierarchy(pingGameObject);
         var abstractPing = FromPingType(pingType, pingGameObject);
         if (abstractPing != null)
         {

@@ -164,6 +164,7 @@ public sealed class ItemContext_Patch : ModulePatch
                 // 创建窗口
                 var matchMakerUiPrefab = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.SendItemMenu);
                 var uiGameObj = Object.Instantiate(matchMakerUiPrefab);
+                FikaFontRepair.RepairHierarchy(uiGameObj);
                 uiGameObj.transform.SetParent(GameObject.Find("Preloader UI/Preloader UI/UIContext/").transform);
                 var screenController = CommonUI.Instance.InventoryScreen.ScreenController;
                 screenController.OnClose += (System.Action)(() => Object.Destroy(uiGameObj));
