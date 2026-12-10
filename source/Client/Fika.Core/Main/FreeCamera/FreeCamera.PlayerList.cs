@@ -33,6 +33,7 @@ public partial class FreeCamera
         if (!_playersTracker.ContainsKey(player.NetId))
         {
             var newObj = Instantiate(_listPlayerPrefab, _freecamUI.ListOfPlayers.Value.transform);
+            FikaFontRepair.RepairHierarchy(newObj);
             var listPlayer = newObj.GetComponent<ListPlayer>();
             if (listPlayer == null)
             {

@@ -55,7 +55,10 @@ internal class CorpsePositionSyncer : MonoBehaviour
         if (_corpse.Ragdoll._isPhysicsDone)
         {
             _data.Position = _corpse.TrackableTransform.position;
-            _data.TransformSyncs = _corpse.TransformSyncs;
+            // 1.3.5：CorpseSyncPacket.TransformSyncs 的类型从 TransformSync[] 换成了
+            // 定长结构体 CorpseTransformSyncs，Corpse.TransformSyncs 数组与它之间没有转换，
+            // 只能由 Corpse 自己按世界坐标抓取填充。
+            _corpse.CaptureWorldTransformSyncs(ref _data.TransformSyncs);
             _data.Done = true;
             _world.WorldPacket.RagdollPackets.Add(_data);
             Destroy(this);

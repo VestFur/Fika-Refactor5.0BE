@@ -566,13 +566,38 @@ public sealed class CoopGame : BaseLocalGame<EftGamePlayerOwner>, IFikaGame, ICl
 
             cameraManager.IsActive = true;
             cameraManager.Blur(false, 0f);
-            cameraManager.SetZBlur(false);
-            var blur = cameraManager._blur;
-            if (blur != null)
+            // 1.3.5：SetZBlur(bool) 与 _blur 已从 ICameraManager 下放到两个实现类
+            // CameraManagerMono / CameraManagerRs 上，接口本身不再有这两个成员。
+            // 运行时实例必是其中之一；用 TryCast（按原生类判定再重建包装）而不是
+            // is/as——接口引用拿到的是按声明类型生成的包装对象，CLR 类型判断会落空。
+            // 同 BaseGameController：_blur 返回的是 RenderStack 的 InventoryBlur
+            // 同 BaseGameController：两家实现类的 _blur 已同名不同型（Mono 是 Assembly-CSharp
+            // 的 InventoryBlur，有 enabled；Rs 是 RenderStack 的 InventoryBlur，只有 IsEnabled），
+            // 所以各自分支里处理。
+            var monoCameraManager = cameraManager.TryCast<CameraManagerMono>();
+            var rsCameraManager = monoCameraManager == null ? cameraManager.TryCast<CameraManagerRs>() : null;
+
+            if (monoCameraManager != null)
             {
-                blur.Disable();
-                blur._value = 0f;
-                blur.enabled = false;
+                monoCameraManager.SetZBlur(false);
+                var monoBlur = monoCameraManager._blur;
+                if (monoBlur != null)
+                {
+                    monoBlur.Disable();
+                    monoBlur._value = 0f;
+                    monoBlur.enabled = false;
+                }
+            }
+            else if (rsCameraManager != null)
+            {
+                rsCameraManager.SetZBlur(false);
+                var rsBlur = rsCameraManager._blur;
+                if (rsBlur != null)
+                {
+                    rsBlur.Disable();
+                    rsBlur._value = 0f;
+                    rsBlur.IsEnabled = false;
+                }
             }
 
             FikaGlobals.LogWarning("[RaidCamera] the camera manager was inactive after the raid start; re-activated it");

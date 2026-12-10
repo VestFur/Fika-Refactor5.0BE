@@ -537,6 +537,7 @@ public class LoadingScreenUI : MonoBehaviour
         _knownNicknames[netId] = nickname;
 
         var go = GameObject.Instantiate(LoadingPlayerPrefab.Value, Stack.Value);
+        FikaFontRepair.RepairHierarchy(go);
         var lsp = go.GetComponent<LoadingScreenPlayer>();
         lsp.SetNickname(nickname);
         _loadingPlayers.Add(netId, lsp);

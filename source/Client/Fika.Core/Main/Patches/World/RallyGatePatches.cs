@@ -99,22 +99,25 @@ internal sealed class RallyZoneEmitPatch : ModulePatch
 /// </summary>
 internal sealed class RallyZoneEventCountPatch : ModulePatch
 {
-    // (2026-10-27 W46) 原来直接 patch typeof(RallyZoneUpdateEvent).Invoke —— 而在 47965 的 interop 里
-    // `Invoke` 只是**声明**（BaseEvent 实现），Harmony 会抛
-    // "You can only patch implemented methods/constructors. Patch the declared method virtual void
-    //  EFT.GlobalEvents.BaseEvent::Invoke() instead."，整条补丁装不上（日志里是一条 PatchException，
-    // 而且它就在无头崩溃那份日志里被看到）。现在改 patch 声明处 BaseEvent.Invoke，并用实例类型过滤，
-    // 只对 RallyZoneUpdateEvent 生效。
+    // (2026-12-10, 48982) 48982 的 interop 里 EFT.GlobalEvents.BaseEvent::Invoke() 是**零参**方法，
+    // 所以原来挂在它上面的 Prefix(BaseEvent __instance, int __0, int __1, ref byte __2) 里
+    // __0/__1/__2 一个都绑不上 —— Harmony 抛 "No parameter found at index 0"：
+    //   [Error :HarmonyX] Failed to patch virtual void EFT.GlobalEvents.BaseEvent::Invoke(): ...
+    //   at HarmonyLib.Public.Patching.HarmonyManipulator.EmitCallParameter(...)
+    // 同一条异常随后被 SPTushonka 的 PatchManager 记成 RallyZoneEventCountPatch 的 PatchException。
+    //
+    // 唯一带这三个参数、而且被真正实现的方法，是 RallyZoneUpdateEvent 自己声明的 Invoke：
+    //   GlobalEvents.dll            : public virtual Void Invoke()                                  (无参，声明处)
+    //   Assembly-CSharp.dll         : public Void Invoke(Int32 zoneId, Byte playersInZone, Byte totalAlive)
+    // 后者非 virtual、有自己的 NativeMethodInfoPtr_Invoke_Public_Void_Int32_Byte_Byte_0，
+    // 不是前者的 override —— 也就是作者原本要打的那个目标。形参按真实参数名对齐，Harmony 收工。
     protected override MethodBase GetTargetMethod() =>
-        AccessTools.Method(typeof(EFT.GlobalEvents.BaseEvent), nameof(EFT.GlobalEvents.BaseEvent.Invoke));
+        AccessTools.Method(typeof(RallyZoneUpdateEvent), nameof(RallyZoneUpdateEvent.Invoke),
+            new[] { typeof(int), typeof(byte), typeof(byte) });
 
     [PatchPrefix]
-    public static void Prefix(EFT.GlobalEvents.BaseEvent __instance, int __0, int __1, ref byte __2)
+    public static void Prefix(int zoneId, byte playersInZone, ref byte totalAlive)
     {
-        if (__instance is not RallyZoneUpdateEvent)
-        {
-            return;
-        }
         // 这是本文件中唯一的行为性补丁：它替换客户端读取其
         // "waiting for players" 面板所用的 TotalAlive。在 Fika raid 之外，该广播保持完全不变。
         if (FikaRaidGate.Skip("RallyZoneUpdateEvent.Invoke prefix"))
@@ -122,7 +125,7 @@ internal sealed class RallyZoneEventCountPatch : ModulePatch
             return;
         }
 
-        __2 = FikaRallyGate.CorrectTotalAlive(__0, __1, __2);
+        totalAlive = FikaRallyGate.CorrectTotalAlive(zoneId, playersInZone, totalAlive);
     }
 }
 

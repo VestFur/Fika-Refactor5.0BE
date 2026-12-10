@@ -474,7 +474,9 @@ internal static unsafe partial class NativeManagedInvoker
             if (klass == null) return;
             var slots = (VirtualInvokeData*)klass.VTable;
             if (slots == null) return;
-            var count = (int)klass.VtableCount;
+            // 1.3.5 的 Il2CppInterop 1.6.18 里，属性名是 VTableCount（大写 T），
+            // 不是旧版的 VtableCount；成员在 INativeClassStruct 上，返回 UInt16&。
+            var count = (int)klass.VTableCount;
             var stock = 0;
             var repointed = 0;
             for (var i = 0; i < count; i++)

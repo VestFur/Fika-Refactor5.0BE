@@ -332,10 +332,14 @@ public sealed partial class FikaClient
             {
                 if (gameWorld.ObservedPlayersCorpses.TryGetValue(ragdollPacket.Id, out var corpse) && corpse.HasRagdoll)
                 {
-                    corpse.ApplyNetPacket(ragdollPacket);
-                    if (ragdollPacket.Done && ragdollPacket.TransformSyncs != null)
+                    // 1.3.5：ApplyNetPacket 多了 remoteTime。CorpseSyncPacket 本身不含时间，队列路径
+                    // （FikaClientWorld）已统一填本地 Time.time；这里同样用本地轴，避免同一具尸体在
+                    // 两条路径间发生时间轴跳变。
+                    corpse.ApplyNetPacket(ragdollPacket, Time.time);
+                    if (ragdollPacket.Done)
                     {
-                        corpse.ForceApplyTransformSync(ragdollPacket.TransformSyncs);
+                        var transformSyncs = ragdollPacket.TransformSyncs;
+                        corpse.ApplyTransformSyncs(ref transformSyncs);
                     }
                 }
                 else if (FikaClientWorld != null)
