@@ -246,6 +246,7 @@ public abstract class BaseGameController
     {
         var asset = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.DebugUI);
         var debugObject = GameObject.Instantiate(asset);
+        FikaFontRepair.RepairHierarchy(debugObject);
         _debugUi = debugObject.GetComponent<DebugUI>();
         debugObject.SetActive(false);
     }
@@ -461,7 +462,10 @@ public abstract class BaseGameController
         if (!bisect.SkipBody && bisect.MenuMusic)
         {
             Singleton<GUISounds>.Instance.BackgroundMusicActive = false;
-            Singleton<GUISounds>.Instance.StopMenuBackgroundMusicWithDelay(timeBeforeDeployLocal);
+            // 1.3.5：StopMenuBackgroundMusicWithDelay(float) 已不存在。
+            // GUISounds 里唯一还接收过渡时间并停止菜单音乐的公开入口是
+            // StopMenuAudio(float transitionTime, Action callback)。
+            Singleton<GUISounds>.Instance.StopMenuAudio(timeBeforeDeployLocal, null);
         }
 
         // 总开关：这个主体里不碰任何原生对象。如果轨迹的最后一个标签是下面的
@@ -734,19 +738,47 @@ public abstract class BaseGameController
             {
                 cameraManager.IsActive = true;
                 cameraManager.Blur(false, 0f);
-                cameraManager.SetZBlur(false);
 
                 // 在 SPT 5 中，倒计时使用的是 CameraManager
                 // 的 InventoryBlur 组件。调用
                 // Blur(false) 会启动一次原生过渡，
                 // 而在 Fika 绕过 LocalGame
                 // 正常启动协程的情况下这并不可靠。还要直接禁用该组件并清除它的值。
-                var inventoryBlur = cameraManager._blur;
-                if (inventoryBlur != null)
+                //
+                // 1.3.5：SetZBlur(bool) 与 _blur 已从 ICameraManager 下放到两个实现类
+                // CameraManagerMono / CameraManagerRs 上，接口本身不再有这两个成员。
+                // 运行时实例必是其中之一；用 TryCast（按原生类判定再重建包装）而不是
+                // is/as——接口引用拿到的是按声明类型生成的包装对象，CLR 类型判断会落空。
+                // 1.3.5 第二层变化：两个实现类的 _blur 返回类型已经分道扬镳 ——
+                // CameraManagerMono._blur 仍是 Assembly-CSharp 的 InventoryBlur(MonoBehaviour，有 enabled)；
+                // CameraManagerRs._blur 换成了 RenderStack 的
+                // RenderStackStructure.ImageEffects.InventoryBlurStructure.InventoryBlur
+                // （父类 Il2CppSystem.Object，没有 enabled，对应属性是 IsEnabled）。
+                // 两家同名不同型，不能用一个局部变量兜，各自分支里处理。
+                var monoCameraManager = cameraManager.TryCast<CameraManagerMono>();
+                var rsCameraManager = monoCameraManager == null ? cameraManager.TryCast<CameraManagerRs>() : null;
+
+                if (monoCameraManager != null)
                 {
-                    inventoryBlur.Disable();
-                    inventoryBlur._value = 0f;
-                    inventoryBlur.enabled = false;
+                    monoCameraManager.SetZBlur(false);
+                    var blur = monoCameraManager._blur;
+                    if (blur != null)
+                    {
+                        blur.Disable();
+                        blur._value = 0f;
+                        blur.enabled = false;
+                    }
+                }
+                else if (rsCameraManager != null)
+                {
+                    rsCameraManager.SetZBlur(false);
+                    var blur = rsCameraManager._blur;
+                    if (blur != null)
+                    {
+                        blur.Disable();
+                        blur._value = 0f;
+                        blur.IsEnabled = false;
+                    }
                 }
 
                 var camera = cameraManager.Camera;
@@ -801,7 +833,10 @@ public abstract class BaseGameController
                     // 同时不永久禁用玩法效果。
                     // 突袭中真正开始一个生命/装备效果时，
                     // 原生控制器会重新启用这些组件。
-                    cameraManager.EffectsController?.ResetEffectsInstant();
+                    // 1.3.5：ResetEffectsInstant 已从 IEffectsController 下放到具体实现
+                    // （EffectsController / EmptyEffectController）；接口里不再声明它。
+                    // 接口引用按声明类型包装，所以走 TryCast 取回真实实现类。
+                    (cameraManager.EffectsController?.TryCast<EffectsController>())?.ResetEffectsInstant();
 
                     var grayscale = camera.GetComponent<PostprocessGrayscale>();
                     if (grayscale != null)
@@ -825,10 +860,17 @@ public abstract class BaseGameController
                     // 因此在这里禁用它们就杀掉了余下整个突袭的夜视：
                     // 按键和头戴状态仍有反应，画面却再也没变。
                     // 请把它们强制置入干净的 "off" 状态，而不是把组件关掉。
-                    ResetVisionEffect(cameraManager.NightVision, "NightVision");
-                    ResetVisionEffect(cameraManager.ThermalVision, "ThermalVision");
+                    // 1.3.5：NightVision / ThermalVision 从 ICameraManager 移到了
+                    // IEffectsController（类型也从具体 MonoBehaviour 变成 INightVision /
+                    // IThermalVision），NightVisionZBlur 则挂在 NightVision 的
+                    // _nightVisionZBlur 上（由 Construct(NightVisionZBlur) 填充）。
+                    // 接口引用按声明类型包装，所以用 TryCast 取回真实组件再交给 ResetVisionEffect。
+                    var effectsController = cameraManager.EffectsController;
+                    var nightVision = effectsController?.NightVision?.TryCast<BSG.CameraEffects.NightVision>();
+                    ResetVisionEffect(nightVision, "NightVision");
+                    ResetVisionEffect(effectsController?.ThermalVision?.TryCast<Behaviour>(), "ThermalVision");
 
-                    var zBlur = cameraManager.NightVisionZBlur;
+                    var zBlur = nightVision?._nightVisionZBlur;
                     if (zBlur != null)
                     {
                         if (zBlur.IsApplied)

@@ -98,6 +98,7 @@ public static class NetManagerUtils
 
         var loadingPrefab = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.LoadingScreenUI);
         var loadingUi = GameObject.Instantiate(loadingPrefab, FikaGameObject.transform);
+        FikaFontRepair.RepairHierarchy(loadingUi);
         LoadingScreenUI.Instance = loadingUi.GetComponent<LoadingScreenUI>();
         
     }

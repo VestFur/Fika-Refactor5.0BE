@@ -15,6 +15,7 @@ using HarmonyLib;
 using Koenigz.PerfectCulling;
 using Koenigz.PerfectCulling.EFT;
 using TMPro;
+using Il2CppObject = Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase;
 
 namespace Fika.Core.Main.FreeCamera;
 
@@ -342,15 +343,20 @@ public class FreeCameraController : MonoBehaviour
     {
         var cameraClass = CameraManager.Instance;
 
-        cameraClass.EffectsController.OnGlassesChanged(null, false);
+        // 1.3.5: EffectsController/NightVision/ThermalVision/VisorEffect/VisorSwitcher 已从
+        // ICameraManager 移到 IEffectsController，且返回类型收窄为接口（IEffectsController 等）；
+        // 具体成员仍在实现类上，而接口引用不是 UnityEngine.Object，所以先取引用再还原具体类型。
+        var effectsController = ((Il2CppObject)cameraClass.EffectsController)?.TryCast<EffectsController>();
 
-        var bloodOnScreen = cameraClass.EffectsController._bloodOnScreen;
+        effectsController?.OnGlassesChanged(null, false);
+
+        var bloodOnScreen = effectsController?._bloodOnScreen;
         if (bloodOnScreen != null)
         {
             Destroy(bloodOnScreen);
         }
 
-        var effectsManagerList = cameraClass.EffectsController._effectAccumulators;
+        var effectsManagerList = effectsController?._effectAccumulators;
         if (effectsManagerList != null)
         {
             for (var i = 0; i < effectsManagerList.Count; i++)
@@ -380,18 +386,35 @@ public class FreeCameraController : MonoBehaviour
             }
         }
 
-        Destroy(cameraClass.EffectsController);
-        cameraClass.VisorEffect.Clear();
-        Destroy(cameraClass.VisorEffect);
-        cameraClass.VisorSwitcher.Deinit();
-        Destroy(cameraClass.VisorSwitcher);
-        if (cameraClass.NightVision.On)
+        if (effectsController != null)
         {
-            cameraClass.NightVision.Switch(false);
+            Destroy(effectsController);
         }
-        if (cameraClass.ThermalVision.On)
+
+        var visorEffect = ((Il2CppObject)effectsController?.VisorEffect)?.TryCast<VisorEffect>();
+        if (visorEffect != null)
         {
-            cameraClass.ThermalVision.Switch(false);
+            visorEffect.Clear();
+            Destroy(visorEffect);
+        }
+
+        var visorSwitcher = ((Il2CppObject)effectsController?.VisorSwitcher)?.TryCast<HysteresisFilter>();
+        if (visorSwitcher != null)
+        {
+            visorSwitcher.Deinit();
+            Destroy(visorSwitcher);
+        }
+
+        var nightVision = ((Il2CppObject)effectsController?.NightVision)?.TryCast<BSG.CameraEffects.NightVision>();
+        if (nightVision != null && nightVision.On)
+        {
+            nightVision.Switch(false);
+        }
+
+        var thermalVision = effectsController?._thermalVision;
+        if (thermalVision != null && thermalVision.On)
+        {
+            thermalVision.Switch(false);
         }
     }
 

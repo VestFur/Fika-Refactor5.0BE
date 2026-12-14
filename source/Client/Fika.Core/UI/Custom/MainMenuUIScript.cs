@@ -1185,6 +1185,7 @@ public class MainMenuUIScript : MonoBehaviour
 
             PanelStep("[MainMenuUI] 2/8 instantiating the panel");
             var mainMenuUI = GameObject.Instantiate(mainMenuUIPrefab);
+            FikaFontRepair.RepairHierarchy(mainMenuUI);
             // 从引擎拥有的面板及其内容存在的那一刻起，就把它们保持为强根：
             // 从此之后，引擎可能是唯一的另一个持有者。
             _panelObject = IsAlive(mainMenuUI) ? mainMenuUI : null;
@@ -1586,6 +1587,7 @@ public class MainMenuUIScript : MonoBehaviour
                 newPlayer = playerParent is null
                     ? GameObject.Instantiate(_playerTemplate)
                     : GameObject.Instantiate(_playerTemplate, playerParent);
+                FikaFontRepair.RepairHierarchy(newPlayer);
             }
             catch (Exception exception)
             {

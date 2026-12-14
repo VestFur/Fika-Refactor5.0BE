@@ -59,12 +59,15 @@ public sealed class ObservedStatisticsManager : Il2CppSystem.Object, IStatistics
 
     }
 
-    public void OnEnemyDamage(DamageInfo damage, EBodyPart bodyPart, string playerProfileId, EPlayerSide playerSide, WildSpawnType role, string groupId, float fullHealth, bool isHeavyDamage, float distance, int hour, List<string> targetEquipment, HealthEffects enemyEffects, List<string> zoneIds)
+    // 1.3.5：IStatisticsManager 的这两个方法末尾各多了一个
+    // Il2CppStringArray enemyBuffs（受害者的 buff 名单）。桩实现必须逐字对齐，
+    // 否则 FikaNativeTypes.ValidateInterfaces 会在加载期抛 MissingMethodException。
+    public void OnEnemyDamage(DamageInfo damage, EBodyPart bodyPart, string playerProfileId, EPlayerSide playerSide, WildSpawnType role, string groupId, float fullHealth, bool isHeavyDamage, float distance, int hour, List<string> targetEquipment, HealthEffects enemyEffects, List<string> zoneIds, Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStringArray enemyBuffs)
     {
         // 不做任何事
     }
 
-    public void OnEnemyKill(DamageInfo damage, EDamageType lethalDamageType, EBodyPart bodyPart, EPlayerSide playerSide, WildSpawnType role, string playerAccountId, string playerProfileId, string playerName, string groupId, int level, int killExp, float distance, int hour, List<string> targetEquipment, HealthEffects enemyEffects, List<string> zoneIds, bool isFriendly, bool isAI)
+    public void OnEnemyKill(DamageInfo damage, EDamageType lethalDamageType, EBodyPart bodyPart, EPlayerSide playerSide, WildSpawnType role, string playerAccountId, string playerProfileId, string playerName, string groupId, int level, int killExp, float distance, int hour, List<string> targetEquipment, HealthEffects enemyEffects, List<string> zoneIds, bool isFriendly, bool isAI, Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppStringArray enemyBuffs)
     {
         // 不做任何事
     }

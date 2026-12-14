@@ -53,6 +53,11 @@ public class MainMenuUIPlayer : MonoBehaviour
     {
         var complete = true;
 
+        // [48982] 先把整行的字体补回来。bundle 里的 TMP 文本按 GUID 引用 2022.3 时代的
+        // "Bender SDF" 字体，Unity 升到 6000.5 后该引用解析成 null，TMP 每次重建画布都会在
+        // MaterialReference..ctor 里抛 NRE，结果就是"有行、没名字"。补字体不动作者的资源包。
+        FikaFontRepair.RepairHierarchy(gameObject);
+
         var playerName = PlayerName is null ? null : PlayerName.Value;
         if (NativeRefGuard.IsProvablyUsable(playerName, "TextMeshProUGUI", out _))
         {

@@ -274,6 +274,7 @@ public sealed class FikaHealthBar : MonoBehaviour
     {
         var uiPrefab = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.PlayerUI);
         var uiGameObj = Instantiate(uiPrefab);
+        FikaFontRepair.RepairHierarchy(uiGameObj);
         _playerPlate = uiGameObj.GetComponent<PlayerPlateUI>();
         _alphaGroup = _playerPlate.AlphaGroup.Value;
         _plateRectTransform = _playerPlate.ScalarObjectScreen.Value.GetComponent<RectTransform>();
@@ -538,6 +539,7 @@ public sealed class FikaHealthBar : MonoBehaviour
         if (_effectIcons.TryGetValue(effect.Type, out var effectSprite))
         {
             var newEffect = Instantiate(_playerPlate.EffectImageTemplate.Value, _playerPlate.EffectsBackground.Value.transform);
+            FikaFontRepair.RepairHierarchy(newEffect);
             HealthBarEffect healthBarEffect = new();
             healthBarEffect.Init(newEffect, effect, effectSprite);
             _effects.Add(healthBarEffect);

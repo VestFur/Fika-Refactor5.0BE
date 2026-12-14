@@ -68,6 +68,7 @@ public class AdminSettingsUIScript : MonoBehaviour
     {
         var gameObject = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.AdminUI);
         var obj = Instantiate(gameObject);
+        FikaFontRepair.RepairHierarchy(obj);
         obj.AddComponent<AdminSettingsUIScript>();
         var rectTransform = obj.transform.GetChild(0).GetChild(0).RectTransform();
         if (rectTransform == null)

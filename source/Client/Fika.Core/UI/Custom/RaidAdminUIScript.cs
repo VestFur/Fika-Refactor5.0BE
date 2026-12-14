@@ -194,6 +194,7 @@ public class RaidAdminUIScript : InputNode
     {
         var gameObject = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.RaidAdminUI);
         var obj = Instantiate(gameObject);
+        FikaFontRepair.RepairHierarchy(obj);
         var uiScript = obj.AddComponent<RaidAdminUIScript>();
 
         var rectTransform = obj.transform.GetChild(0).GetChild(0).RectTransform();

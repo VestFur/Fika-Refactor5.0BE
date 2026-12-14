@@ -11,6 +11,7 @@ using Fika.Core.Main.Components;
 using Fika.Core.Main.GameMode;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
+using Il2CppObject = Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase;
 
 namespace Fika.Core.Main.FreeCamera;
 
@@ -117,14 +118,19 @@ public partial class FreeCamera : MonoBehaviour
         _showOverlay = FikaPlugin.Instance.Settings.KeybindOverlay.Value;
         FikaPlugin.Instance.Settings.KeybindOverlay.SettingChanged += KeybindOverlay_SettingChanged;
 
-        _nightVision = CameraManager.Instance.NightVision;
-        _thermalVision = CameraManager.Instance.ThermalVision;
+        // 1.3.5: NightVision/ThermalVision 已从 ICameraManager 移到 IEffectsController，
+        // 且返回类型收窄为 INightVision/IThermalVision 接口；.Switch(bool)/.On 仍在具体实现类上，
+        // 所以按接口取引用后再还原成具体类型（TryCast 会做 il2cpp 侧类型校验，不符返回 null）。
+        var effectsController = CameraManager.Instance.EffectsController;
+        _nightVision = ((Il2CppObject)effectsController?.NightVision)?.TryCast<NightVision>();
+        _thermalVision = ((Il2CppObject)effectsController?.ThermalVision)?.TryCast<ThermalVision>();
 
         _freeCameraController = Singleton<GameWorld>.Instance.gameObject.GetComponent<FreeCameraController>();
         _originalFov = CameraManager.Instance.Fov;
 
         var asset = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.FreecamUI);
         var freecamObject = Instantiate(asset);
+        FikaFontRepair.RepairHierarchy(freecamObject);
         freecamObject.transform.SetParent(transform);
         _freecamUI = freecamObject.GetComponent<FreecamUI>();
         if (_freecamUI == null)

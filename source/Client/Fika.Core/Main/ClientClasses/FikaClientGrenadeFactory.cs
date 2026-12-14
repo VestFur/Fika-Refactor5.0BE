@@ -29,9 +29,8 @@ public class FikaClientGrenadeFactory : GrenadeFactory
         return gameObject.AddComponent<FikaClientStunGrenade>();
     }
 
-    public override TearGasGrenade AddTearGasGrenade(GameObject gameObject)
-    {
-        return gameObject.AddComponent<FikaClientTearGasGrenade>();
-    }
+    // [48982] EFT 1.3.5 删除了 TearGasGrenade / ObservedTearGasGrenade，
+    // 基类 GrenadeFactory 也没有 AddTearGasGrenade 了（现存 AddGrenade/AddSmokeGrenade/
+    // AddStunGrenade/AddVolumetricGrenade）。此 override 无处可挂，整段移除。
 }
 

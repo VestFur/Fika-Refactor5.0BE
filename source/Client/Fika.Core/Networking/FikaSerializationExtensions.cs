@@ -947,13 +947,13 @@ public static class FikaSerializationExtensions
         writer.PutUnmanaged(packet.Position);
         writer.Put(packet.Done);
 
-        if (packet.Done && packet.TransformSyncs != null)
+        if (packet.Done)
         {
             var transforms = packet.TransformSyncs;
             for (var i = 0; i < 12; i++)
             {
-                writer.PutUnmanaged(transforms[i].Position);
-                writer.PutUnmanaged(transforms[i].Rotation);
+                writer.PutUnmanaged(transforms.Get(i).Position);
+                writer.PutUnmanaged(transforms.Get(i).Rotation);
             }
         }
     }
@@ -974,14 +974,13 @@ public static class FikaSerializationExtensions
 
         if (packet.Done)
         {
-            packet.TransformSyncs = new TransformSync[12];
             for (var i = 0; i < 12; i++)
             {
-                packet.TransformSyncs[i] = new()
+                packet.TransformSyncs.Set(i, new()
                 {
                     Position = reader.GetUnmanaged<Vector3>(),
                     Rotation = reader.GetUnmanaged<Quaternion>()
-                };
+                });
             }
         }
 

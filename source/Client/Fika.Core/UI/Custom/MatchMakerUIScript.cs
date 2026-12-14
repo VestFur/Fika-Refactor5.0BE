@@ -143,6 +143,7 @@ public class MatchMakerUIScript : MonoBehaviour
 
         var matchMakerUiPrefab = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.MatchmakerUI);
         var uiGameObj = Instantiate(matchMakerUiPrefab);
+        FikaFontRepair.RepairHierarchy(uiGameObj);
         _mmGameObject = uiGameObj;
         _fikaMatchMakerUi = uiGameObj.GetComponent<MatchMakerUI>();
         _fikaMatchMakerUi.transform.parent = transform;
@@ -388,6 +389,7 @@ public class MatchMakerUIScript : MonoBehaviour
         AcceptButton.Interactable = false;
 
         _newBackButton = Instantiate(BackButton.gameObject, BackButton.transform.parent);
+        FikaFontRepair.RepairHierarchy(_newBackButton);
         UnityEngine.Events.UnityEvent newEvent = new();
         newEvent.AddListener(BackButton.OnClick.Invoke);
         var newButtonComponent = _newBackButton.GetComponent<DefaultUIButton>();
@@ -584,6 +586,7 @@ public class MatchMakerUIScript : MonoBehaviour
 
             // 服务器对象
             var server = Instantiate(_fikaMatchMakerUi.RaidGroupDefaultToClone.Value, _fikaMatchMakerUi.RaidGroupDefaultToClone.Value.transform.parent);
+            FikaFontRepair.RepairHierarchy(server);
             server.SetActive(true);
             _matchesListObjects.Add(server);
 

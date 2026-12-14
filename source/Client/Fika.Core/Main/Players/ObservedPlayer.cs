@@ -550,7 +550,7 @@ public sealed class ObservedPlayer : FikaPlayer
             player.StatisticsManager.OnEnemyDamage(DamageInfo, bodyPart, ProfileId, Side, Profile.Info.Settings.Role,
                 GroupId, HealthController.GetBodyPartHealth(EBodyPart.Common, false).Maximum, flag,
                 Vector3.Distance(player.Transform.position, Transform.position), CurrentHour,
-                Inventory.EquippedInSlotsTemplateIds, HealthController.BodyPartEffects, TriggerZones);
+                Inventory.EquippedInSlotsTemplateIds, HealthController.BodyPartEffects, TriggerZones, HealthController.ActiveBuffsNames());
         }
     }
 

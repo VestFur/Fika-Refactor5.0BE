@@ -150,9 +150,13 @@ public class FikaClientWorld : World
                     var data = RagdollPackets[i];
                     if (!corpses.TryGetValue(data.Id, out var corpse) || corpse == null || !corpse.HasRagdoll)
                         continue;
-                    corpse.ApplyNetPacket(data);
-                    if (data.Done && data.TransformSyncs != null)
-                        corpse.ForceApplyTransformSync(data.TransformSyncs);
+                    // 1.3.5：ApplyNetPacket 多了 remoteTime。Fika 的尸体报文不含该字段，
+                    // 这里用本地 Time.time（Host 侧填 WorldPacket.RemoteTime 用的正是这个表达式）。
+                    corpse.ApplyNetPacket(data, Time.time);
+                    // CorpseTransformSyncs 现在是定长结构体，不再有 null；报文只在 Done 时
+                    // 携带 12 个 sync，所以 Done 就是原来的 !null 判据。
+                    if (data.Done)
+                        corpse.ApplyTransformSyncs(ref data.TransformSyncs);
                     RagdollPackets.RemoveAt(i);
                 }
             }

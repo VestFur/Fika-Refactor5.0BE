@@ -205,6 +205,7 @@ public sealed class ServerPacketSender : MonoBehaviour, IPacketSender
 
             var basePingPrefab = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.Ping);
             var basePing = GameObject.Instantiate(basePingPrefab);
+            FikaFontRepair.RepairHierarchy(basePing);
             var hitPoint = hit.point;
             var abstractPing = PingFactory.FromPingType(pingType, basePing);
             var pingColor = FikaPlugin.Instance.Settings.PingColor.Value;

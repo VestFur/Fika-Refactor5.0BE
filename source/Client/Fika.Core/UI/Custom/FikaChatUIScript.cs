@@ -198,6 +198,7 @@ public class FikaChatUIScript : InputNode
     {
         var gameObject = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.FikaChatUI);
         var obj = Instantiate(gameObject);
+        FikaFontRepair.RepairHierarchy(obj);
         var uiScript = obj.AddComponent<FikaChatUIScript>();
         var rectTransform = obj.transform.GetChild(0).GetChild(0).RectTransform();
         if (rectTransform == null)

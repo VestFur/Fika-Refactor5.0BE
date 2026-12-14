@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using Comfort.Common;
 using EFT;
 using EFT.Interactive;
@@ -42,7 +42,7 @@ public sealed class WorldInteractionPacket : IPoolSubPacket
         var worldInteractiveObject = Singleton<GameWorld>.Instance.FindDoor(InteractiveId);
         if (worldInteractiveObject != null)
         {
-            if (worldInteractiveObject.isActiveAndEnabled && !worldInteractiveObject.ForceLocalInteraction)
+            if (worldInteractiveObject.isActiveAndEnabled)
             {
 #if DEBUG
                 FikaGlobals.LogInfo($"Interacting with door, type: {InteractionType}, stage: {InteractionStage}");

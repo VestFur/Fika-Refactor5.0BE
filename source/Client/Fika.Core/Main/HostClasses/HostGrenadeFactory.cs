@@ -29,8 +29,5 @@ public class HostGrenadeFactory : GrenadeFactory
         return gameObject.AddComponent<FikaHostStunGrenade>();
     }
 
-    public override TearGasGrenade AddTearGasGrenade(GameObject gameObject)
-    {
-        return gameObject.AddComponent<FikaHostTearGasGrenade>();
-    }
+    // [48982] 同 FikaClientGrenadeFactory：TearGasGrenade 在 1.3.5 已被移除。
 }
