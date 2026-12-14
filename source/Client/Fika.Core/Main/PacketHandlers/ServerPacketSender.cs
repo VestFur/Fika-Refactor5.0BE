@@ -1,7 +1,6 @@
-// © 2026 Lacyway All Rights Reserved
-
 using System;
 using System.Threading.Tasks;
+using BepInEx.Configuration;
 using Comfort.Common;
 using EFT;
 using EFT.Interactive;
@@ -15,217 +14,228 @@ using Fika.Core.Main.GameMode;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
 using Fika.Core.Networking;
+using Fika.Core.Networking.LiteNetLib;
+using Fika.Core.Networking.LiteNetLib.Utils;
+using Fika.Core.Networking.Packets.Generic;
 using Fika.Core.Networking.Packets.Generic.SubPackets;
 using Fika.Core.Networking.Packets.Player;
 using Fika.Core.UI.Custom;
+using Il2CppInterop.Runtime.Attributes;
+using Il2CppInterop.Runtime.Injection;
+using UnityEngine;
 
 namespace Fika.Core.Main.PacketHandlers;
 
 public sealed class ServerPacketSender : MonoBehaviour, IPacketSender
 {
-    public ServerPacketSender(System.IntPtr pointer) : base(pointer) { }
+	private FikaPlayer _player;
 
+	private int _animHash;
 
-    public ServerPacketSender() : this(Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorPointer<ServerPacketSender>())
-    {
-        Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorBody(this);
-    }
+	private float _lastPingTime;
 
-    public bool Enabled { get; set; }
-    public bool SendState { get; set; }
-    public IFikaNetworkManager NetworkManager { get; set; }
+	private float _updateRate;
 
-    private FikaPlayer _player;
-    private int _animHash;
-    private bool IsMoving
-    {
-        get
-        {
-            return _player.MovementContext.PlayerAnimator.Animator.GetBool(_animHash);
-        }
-    }
+	private float _updateCount;
 
-    private bool CanPing
-    {
-        get
-        {
-            return FikaPlugin.Instance.Settings.UsePingSystem.Value && _player.IsYourPlayer && Input.GetKey(FikaPlugin.Instance.Settings.PingButton.Value.MainKey)
-                && FikaGlobals.AreModifiersPressed(FikaPlugin.Instance.Settings.PingButton.Value) && !MonoBehaviourSingleton<PreloaderUI>.Instance.Console.IsConsoleVisible
-                && _lastPingTime < DateTime.Now.AddSeconds(-3) && !FikaChatUIScript.IsActive && FikaSingleton<IFikaGame>.Instantiated &&
-                FikaSingleton<IFikaGame>.Instance.GameController.GameInstance.Status is GameStatus.Started && !_player.IsInventoryOpened;
-        }
-    }
+	private float _updatesPerTick;
 
-    private DateTime _lastPingTime;
-    private float _updateRate;
-    private float _updateCount;
-    private float _updatesPerTick;
+	public bool Enabled { get; set; }
 
-    public static Task<ServerPacketSender> Create(FikaPlayer player)
-    {
-        var sender = player.gameObject.AddComponent<ServerPacketSender>();
-        sender._player = player;
-        sender.NetworkManager = FikaSingleton<FikaServer>.Instance;
-        sender.enabled = false;
-        sender._lastPingTime = DateTime.Now;
-        sender._updateRate = sender.NetworkManager.SendRate;
-        sender._updateCount = 0;
-        sender._updatesPerTick = 1f / sender._updateRate;
-        sender._animHash = PlayerAnimator.INERT_PARAM_HASH;
-        return Task.FromResult(sender);
-    }
+	public bool SendState { get; set; }
 
-    public void Init()
-    {
-        enabled = true;
-        Enabled = true;
-        SendState = true;
-        if (_player.FikaQuests is ClientQuestController clientQuestController)
-        {
-            clientQuestController.LateInit();
-        }
-    }
+	public IFikaNetworkManager NetworkManager { get; set; }
 
-    [Il2CppInterop.Runtime.Attributes.HideFromIl2Cpp]
-    public void SendPacket<T>(ref T packet, bool forced = false) where T : INetSerializable
-    {
-        if (!Enabled && !forced)
-        {
-            return;
-        }
+	private bool IsMoving => _player.MovementContext.PlayerAnimator.Animator.GetBool(_animHash);
 
-        NetworkManager.SendData(ref packet, DeliveryMethod.ReliableOrdered);
-    }
+	private bool CanPing
+	{
+		get
+		{
+			//IL_0038: Unknown result type (might be due to invalid IL or missing references)
+			//IL_003d: Unknown result type (might be due to invalid IL or missing references)
+			//IL_005e: Unknown result type (might be due to invalid IL or missing references)
+			if (FikaPlugin.Instance.Settings.UsePingSystem.Value && _player.IsYourPlayer)
+			{
+				KeyboardShortcut value = FikaPlugin.Instance.Settings.PingButton.Value;
+				if (Input.GetKey(value.MainKey) && FikaGlobals.AreModifiersPressed(value) && !MonoBehaviourSingleton<PreloaderUI>.Instance.Console.IsConsoleVisible && Time.unscaledTime - _lastPingTime >= 3f && !FikaChatUIScript.IsActive && FikaSingleton<IFikaGame>.Instantiated && FikaSingleton<IFikaGame>.Instance.GameController.GameInstance.Status == GameStatus.Started)
+				{
+					return !_player.IsInventoryOpened;
+				}
+			}
+			return false;
+		}
+	}
 
-    private void Update()
-    {
-        if (!SendState)
-        {
-            return;
-        }
+	public ServerPacketSender(nint pointer)
+		: base(pointer)
+	{
+	}
 
-        _updateCount += Time.unscaledDeltaTime;
-        if (_updateCount >= _updatesPerTick)
-        {
-            SendPlayerState();
-            _updateCount -= _updatesPerTick;
-        }
-    }
+	public ServerPacketSender()
+		: this(ClassInjector.DerivedConstructorPointer<ServerPacketSender>())
+	{
+		ClassInjector.DerivedConstructorBody(this);
+	}
 
-    private void SendPlayerState()
-    {
-        var state = new PlayerStateData(_player, IsMoving);
-        NetworkManager.SendPlayerState(ref state);
-    }
+	public static Task<ServerPacketSender> Create(FikaPlayer player)
+	{
+		ServerPacketSender serverPacketSender = player.gameObject.AddComponent<ServerPacketSender>();
+		serverPacketSender._player = player;
+		serverPacketSender.NetworkManager = FikaSingleton<FikaServer>.Instance;
+		serverPacketSender.enabled = false;
+		serverPacketSender._lastPingTime = Time.unscaledTime;
+		serverPacketSender._updateRate = serverPacketSender.NetworkManager.SendRate;
+		serverPacketSender._updateCount = 0f;
+		serverPacketSender._updatesPerTick = 1f / serverPacketSender._updateRate;
+		serverPacketSender._animHash = PlayerAnimator.INERT_PARAM_HASH;
+		return Task.FromResult(serverPacketSender);
+	}
 
-    private void LateUpdate()
-    {
-        if (CanPing)
-        {
-            SendPing();
-        }
-    }
+	public void Init()
+	{
+		enabled = true;
+		Enabled = true;
+		SendState = true;
+		if (_player.FikaQuests is ClientQuestController clientQuestController)
+		{
+			clientQuestController.LateInit();
+		}
+	}
 
-    private void SendPing()
-    {
-        Transform originTransform;
-        Ray sourceRaycast;
-        var freeCamController = FikaSingleton<FreeCameraController>.Instance;
-        if (freeCamController != null && freeCamController.IsScriptActive)
-        {
-            originTransform = freeCamController.CameraMain.gameObject.transform;
-            sourceRaycast = new(originTransform.position + originTransform.forward / 2f, originTransform.forward);
-        }
-        else if (_player.HealthController.IsAlive)
-        {
-            if (_player.HandsController?.TryCast<FikaClientFirearmController>() is { } controller && controller.IsAiming)
-            {
-                sourceRaycast = new(controller.FireportPosition, controller.WeaponDirection);
-            }
-            else
-            {
-                originTransform = _player.CameraPosition;
-                sourceRaycast = new(originTransform.position + originTransform.forward / 2f, _player.LookDirection);
-            }
-        }
-        else
-        {
-            return;
-        }
-        if (Physics.Raycast(sourceRaycast, out var hit, FikaGlobals.PingRange, FikaGlobals.PingMask))
-        {
-            _lastPingTime = DateTime.Now;
-            Singleton<GUISounds>.Instance.PlayUISound(PingFactory.GetPingSound());
-            var hitGameObject = hit.collider.gameObject;
-            var hitLayer = hitGameObject.layer;
+	[HideFromIl2Cpp]
+	public void SendPacket<T>(ref T packet, bool forced = false) where T : INetSerializable
+	{
+		if (Enabled || forced)
+		{
+			NetworkManager.SendData(ref packet, DeliveryMethod.ReliableOrdered);
+		}
+	}
 
-            var pingType = PingFactory.EPingType.Point;
-            object userData = null;
-            string localeId = null;
+	private void Update()
+	{
+		if (SendState)
+		{
+			_updateCount += Time.unscaledDeltaTime;
+			if (_updateCount >= _updatesPerTick)
+			{
+				SendPlayerState();
+				_updateCount -= _updatesPerTick;
+			}
+		}
+	}
 
-#if DEBUG
-            ConsoleScreen.Log(statement: $"{hit.collider.GetFullPath()}: {LayerMask.LayerToName(hitLayer)}/{hitGameObject.name}");
-#endif
+	private void SendPlayerState()
+	{
+		if (NetworkManager is FikaServer server && (server.NetServer == null || server.NetServer.ConnectedPeersCount == 0))
+		{
+			return;
+		}
+		PlayerStateData packet = new PlayerStateData(_player, IsMoving);
+		NetworkManager.SendPlayerState(ref packet);
+	}
 
-            if (LayerMask.LayerToName(hitLayer) == "Player")
-            {
-                if (hitGameObject.TryGetComponent(out Player player))
-                {
-                    pingType = PingFactory.EPingType.Player;
-                    userData = player;
-                }
-            }
-            else if (LayerMask.LayerToName(hitLayer) == "Deadbody")
-            {
-                pingType = PingFactory.EPingType.DeadBody;
-                userData = hitGameObject;
-            }
-            else if (hitGameObject.TryGetComponent(out LootableContainer container))
-            {
-                pingType = PingFactory.EPingType.LootContainer;
-                userData = container;
-                localeId = container.ItemOwner.Name;
-            }
-            else if (hitGameObject.TryGetComponent(out LootItem lootItem))
-            {
-                pingType = PingFactory.EPingType.LootItem;
-                userData = lootItem;
-                localeId = lootItem.Item.ShortName;
-            }
-            else if (hitGameObject.TryGetComponent(out Door door))
-            {
-                pingType = PingFactory.EPingType.Door;
-                userData = door;
-            }
-            else if (hitGameObject.TryGetComponent(out InteractableObject interactable))
-            {
-                pingType = PingFactory.EPingType.Interactable;
-                userData = interactable;
-            }
+	private void LateUpdate()
+	{
+		if (CanPing)
+		{
+			SendPing();
+		}
+	}
 
-            var basePingPrefab = InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.Ping);
-            var basePing = GameObject.Instantiate(basePingPrefab);
-            FikaFontRepair.RepairHierarchy(basePing);
-            var hitPoint = hit.point;
-            var abstractPing = PingFactory.FromPingType(pingType, basePing);
-            var pingColor = FikaPlugin.Instance.Settings.PingColor.Value;
-            pingColor = new(pingColor.r, pingColor.g, pingColor.b, 1);
-            // 以 ref 传入，这样需要时我们可以修改它，例如：标记一个开关时，我希望它位于 switch.gameObject.position + Vector3.up
-            abstractPing.Initialize(ref hitPoint, userData, pingColor);
+	private void SendPing()
+	{
+		FreeCameraController instance = FikaSingleton<FreeCameraController>.Instance;
+		Ray ray;
+		if (instance != null && instance.IsScriptActive)
+		{
+			Transform transform = instance.CameraMain.gameObject.transform;
+			ray = new Ray(transform.position + transform.forward / 2f, transform.forward);
+		}
+		else
+		{
+			if (!_player.HealthController.IsAlive)
+			{
+				return;
+			}
+			FikaClientFirearmController fikaClientFirearmController = _player.HandsController?.TryCast<FikaClientFirearmController>();
+			if ((object)fikaClientFirearmController != null && fikaClientFirearmController.IsAiming)
+			{
+				ray = new Ray(fikaClientFirearmController.FireportPosition, fikaClientFirearmController.WeaponDirection);
+			}
+			else
+			{
+				Transform transform = _player.CameraPosition;
+				ray = new Ray(transform.position + transform.forward / 2f, _player.LookDirection);
+			}
+		}
+		if (!Physics.Raycast(ray, out var hitInfo, 1000f, FikaGlobals.PingMask))
+		{
+			return;
+		}
+		_lastPingTime = Time.unscaledTime;
+		Singleton<GUISounds>.Instance.PlayUISound(PingFactory.GetPingSound());
+		GameObject gameObject = hitInfo.collider.gameObject;
+		int layer = gameObject.layer;
+		PingFactory.EPingType type = PingFactory.EPingType.Point;
+		object userObject = null;
+		string localeId = null;
+		LootableContainer component2;
+		LootItem component3;
+		Door component4;
+		InteractableObject component5;
+		if (LayerMask.LayerToName(layer) == "Player")
+		{
+			if (gameObject.TryGetComponent<Player>(out var component))
+			{
+				type = PingFactory.EPingType.Player;
+				userObject = component;
+			}
+		}
+		else if (LayerMask.LayerToName(layer) == "Deadbody")
+		{
+			type = PingFactory.EPingType.DeadBody;
+			userObject = gameObject;
+		}
+		else if (gameObject.TryGetComponent<LootableContainer>(out component2))
+		{
+			type = PingFactory.EPingType.LootContainer;
+			userObject = component2;
+			localeId = component2.ItemOwner.Name;
+		}
+		else if (gameObject.TryGetComponent<LootItem>(out component3))
+		{
+			type = PingFactory.EPingType.LootItem;
+			userObject = component3;
+			localeId = component3.Item.ShortName;
+		}
+		else if (gameObject.TryGetComponent<Door>(out component4))
+		{
+			type = PingFactory.EPingType.Door;
+			userObject = component4;
+		}
+		else if (gameObject.TryGetComponent<InteractableObject>(out component5))
+		{
+			type = PingFactory.EPingType.Interactable;
+			userObject = component5;
+		}
+		GameObject root = UnityEngine.Object.Instantiate(InternalBundleLoader.Instance.GetFikaAsset(InternalBundleLoader.EFikaAsset.Ping));
+		FikaFontRepair.RepairHierarchy(root);
+		Vector3 point = hitInfo.point;
+		PingFactory.AbstractPing abstractPing = PingFactory.FromPingType(type, root);
+		Color value = FikaPlugin.Instance.Settings.PingColor.Value;
+		value = new Color(value.r, value.g, value.b, 1f);
+		abstractPing.Initialize(ref point, userObject, value);
+		NetworkManager.SendGenericPacket(EGenericSubPacketType.Ping, PingPacket.FromValue(point, type, value, _player.Profile.GetDisplayName(), localeId), broadcast: true);
+		if (FikaPlugin.Instance.Settings.PlayPingAnimation.Value && _player.HealthController.IsAlive)
+		{
+			_player.ShowGesture(EInteraction.ThereGesture);
+		}
+	}
 
-            NetworkManager.SendGenericPacket(Networking.Packets.Generic.EGenericSubPacketType.Ping,
-                PingPacket.FromValue(hitPoint, pingType, pingColor, _player.Profile.GetDisplayName(), localeId), true);
-
-            if (FikaPlugin.Instance.Settings.PlayPingAnimation.Value && _player.HealthController.IsAlive)
-            {
-                _player.ShowGesture(EInteraction.ThereGesture);
-            }
-        }
-    }
-
-    public void DestroyThis()
-    {
-        NetworkManager = null;
-        Destroy(this);
-    }
+	public void DestroyThis()
+	{
+		NetworkManager = null;
+		UnityEngine.Object.Destroy(this);
+	}
 }

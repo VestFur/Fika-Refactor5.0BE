@@ -1,9 +1,13 @@
+using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Linq;
+using BSG.CameraEffects;
+using BepInEx.Configuration;
 using Comfort.Common;
 using EFT;
 using EFT.CameraControl;
+using EFT.HealthSystem;
 using EFT.Settings;
 using EFT.UI;
 using Fika.Core.Main.Components;
@@ -11,719 +15,711 @@ using Fika.Core.Main.GameMode;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
 using Fika.Core.UI;
-using HarmonyLib;
+using Il2CppInterop.Runtime.Injection;
+using Il2CppInterop.Runtime.InteropTypes;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
+using Il2CppSystem;
+using Il2CppSystem.Collections.Generic;
 using Koenigz.PerfectCulling;
 using Koenigz.PerfectCulling.EFT;
 using TMPro;
-using Il2CppObject = Il2CppInterop.Runtime.InteropTypes.Il2CppObjectBase;
+using UnityEngine;
 
 namespace Fika.Core.Main.FreeCamera;
 
-/// <summary>
-/// 本实现极大程度上基于 Terkoiz 在此处的工作。感谢你的工作，Terkoiz！<br/>
-/// <see href="https://dev.sp-tarkov.com/Terkoiz/Freecam/raw/branch/master/project/Terkoiz.Freecam/FreecamController.cs"/>
-/// </summary>
-
 public class FreeCameraController : MonoBehaviour
 {
-    public FreeCameraController(System.IntPtr pointer) : base(pointer) { }
-
-
-    public FreeCameraController() : this(Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorPointer<FreeCameraController>())
-    {
-        Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorBody(this);
-    }
-
-    private FikaPlayer Player
-    {
-        get
-        {
-            return Singleton<GameWorld>.Instance?.MainPlayer?.TryCast<FikaPlayer>();
-        }
-    }
-
-    public bool IsScriptActive
-    {
-        get
-        {
-            if (_freeCamScript != null)
-            {
-                return _freeCamScript.IsActive;
-            }
-            return false;
-        }
-    }
-
-    public Camera CameraMain { get; private set; }
-
-    private EftBattleUIScreen BattleUI
-    {
-        get
-        {
-            if (_playerUI == null)
-            {
-                var gameObject = GameObject.Find("BattleUIScreen");
-                if (gameObject == null)
-                {
-                    return null;
-                }
-
-                _playerUI = gameObject.GetComponent<EftBattleUIScreen>();
-                if (_playerUI == null)
-                {
-                    return null;
-                }
-            }
-
-            return _playerUI;
-        }
-        set
-        {
-            _playerUI = value;
-        }
-    }
-
-    private EftBattleUIScreen _playerUI;
-    private GameObject _cameraParent;
-    private bool _isSpectator;
-    private FreeCamera _freeCamScript;
-    private bool _uiHidden;
-    private bool _effectsCleared;
-    private GamePlayerOwner _gamePlayerOwner;
-    private Vector3 _lastKnownPosition;
-    private CoopHandler _coopHandler;
-    private TextMeshProUGUI _extractText;
-    private bool _extracted;
-    private DeathFade _deathFade;
-    private bool _deathFadeEnabled;
-    private DisablerCullingObjectBase[] _allCullingObjects;
-    private List<PerfectCullingBakeGroup> _previouslyActiveBakeGroups;
-    private bool _hasEnabledCulling;
-    private System.Action<EDamageType> _diedHandler;
-
-    protected void Awake()
-    {
-        _cameraParent = new GameObject("CameraParent");
-        var FCamera = _cameraParent.GetOrAddComponent<Camera>();
-        FCamera.enabled = false;
-        _isSpectator = FikaBackendUtils.IsSpectator;
-    }
-
-    protected void Start()
-    {
-        // 查找主相机
-        CameraMain = CameraManager.Instance.Camera;
-        if (CameraMain == null)
-        {
-            return;
-        }
-
-        // 将 Freecam 脚本添加到场景中的主相机
-        _freeCamScript = CameraMain.gameObject.AddComponent<FreeCamera>();
-        if (_freeCamScript == null)
-        {
-            return;
-        }
-
-        // 获取 GamePlayerOwner 组件
-        _gamePlayerOwner = GetLocalPlayerFromWorld().GetComponentInChildren<GamePlayerOwner>();
-        if (_gamePlayerOwner == null)
-        {
-            return;
-        }
-
-        _deathFade = CameraManager.Instance.Camera.GetComponent<DeathFade>();
-        // DeathFade 是一个相机后处理效果。它必须在
-        // 正常 raid 启动期间保持禁用；在此处启用它会让倒计时
-        // 在 Fika 跳过 LocalGame 的原生部署流程之后仍让第一人称视角
-        // 保持模糊。DeathMainPlayer_DiedEvent 只在玩家真正死亡时
-        // 才启用它。
-        if (_deathFade != null)
-        {
-            _deathFade.DisableEffectInstant();
-            _deathFade.enabled = false;
-        }
-
-        _allCullingObjects = FindObjectsOfType<DisablerCullingObjectBase>();
-        _previouslyActiveBakeGroups = [];
-
-        _diedHandler = (System.Action<EDamageType>)MainPlayer_DiedEvent;
-        Player.ActiveHealthController.DiedEvent += _diedHandler;
-
-        if (CoopHandler.TryGetCoopHandler(out var cHandler))
-        {
-            _coopHandler = cHandler;
-        }
-
-        CoopGame.MainPlayerExtracted += MainPlayerExtracted;
-    }
-
-    private void MainPlayerExtracted(FikaPlayer player)
-    {
-        if (_extracted)
-        {
-            return;
-        }
-
-#if DEBUG
-        FikaGlobals.LogInfo("Freecam: player has extracted");
-#endif
-        var fikaGame = _coopHandler.LocalGameInstance;
-        if (fikaGame.ExtractedPlayers.Contains(Player.NetId))
-        {
-            Player.ActiveHealthController.DiedEvent -= _diedHandler;
-            _extracted = true;
-            _freeCamScript.Extracted = true;
-            ShowExtractMessage();
-        }
-
-        if (!_freeCamScript.IsActive)
-        {
-            _freeCamScript.RecalculateOnExtract();
-            ToggleUI();
-            if (FikaPlugin.Instance.Settings.AllowSpectateFreeCam || _isSpectator)
-            {
-                _freeCamScript.transform.position = _lastKnownPosition;
-                ToggleCamera();
-            }
-            else
-            {
-                ToggleSpectateCamera();
-            }
-        }
-
-        if (!_effectsCleared)
-        {
-            if (Player != null)
-            {
-                Player.Muffled = false;
-                Player.HeavyBreath = false;
-            }
-
-            if (CameraManager.Exist)
-            {
-                ClearEffects();
-            }
-            _effectsCleared = true;
-        }
-    }
-
-    private void MainPlayer_DiedEvent(EDamageType obj)
-    {
-        Player.ActiveHealthController.DiedEvent -= _diedHandler;
-
-        if (!_deathFadeEnabled)
-        {
-            _deathFade.EnableEffect();
-            _deathFadeEnabled = true;
-        }
-
-        Fika.Core.Il2CppCoroutineExtensions.StartCoroutine(this, DeathRoutine());
-    }
-
-    protected void Update()
-    {
-        if (_gamePlayerOwner == null)
-        {
-            return;
-        }
-
-        if (Player == null)
-        {
-            return;
-        }
-
-        if (Player.ActiveHealthController == null)
-        {
-            return;
-        }
-
-        var quitState = _coopHandler.QuitState;
-        if (quitState != CoopHandler.EQuitState.Extracted)
-        {
-            _lastKnownPosition = Player.PlayerBones.Neck.position;
-        }
-
-        if (_extracted && !_freeCamScript.IsActive)
-        {
-            ToggleUI();
-            if (FikaPlugin.Instance.Settings.AllowSpectateFreeCam || _isSpectator)
-            {
-                ToggleCamera();
-            }
-            else
-            {
-                ToggleSpectateCamera();
-            }
-        }
-
-        if (FikaPlugin.Instance.Settings.FreeCamButton.Value.IsDown())
-        {
-            if (!FikaPlugin.Instance.Settings.AllowFreeCam)
-            {
-                return;
-            }
-
-            if (quitState == CoopHandler.EQuitState.None)
-            {
-                ToggleCamera();
-                ToggleUI();
-                return;
-            }
-        }
-
-        if (quitState == CoopHandler.EQuitState.Extracted && !_extracted)
-        {
-
-        }
-    }
-
-    private IEnumerator DeathRoutine()
-    {
-        if (!_isSpectator)
-        {
-            yield return new WaitSeconds(5f);
-        }
-
-        var cameraClassInstance = CameraManager.Instance;
-        if (cameraClassInstance == null)
-        {
-            yield break;
-        }
-
-        if (cameraClassInstance.EffectsController == null)
-        {
-            yield break;
-        }
-
-        if (cameraClassInstance.Camera != null)
-        {
-            cameraClassInstance.Camera.fieldOfView = Singleton<SettingsManager>.Instance.Game.Settings.FieldOfView;
-        }
-
-        // 禁用 DeathFade 效果并切换相机
-        _deathFade.DisableEffect();
-        if (!_freeCamScript.IsActive)
-        {
-            ToggleUI();
-            if (FikaPlugin.Instance.Settings.AllowSpectateFreeCam || _isSpectator)
-            {
-                ToggleCamera();
-
-                if (_isSpectator)
-                {
-                    // 把相机循环切换到任意存活玩家
-                    _freeCamScript.CycleSpectatePlayers();
-                }
-            }
-            else
-            {
-                ToggleSpectateCamera();
-            }
-        }
-        ShowExtractMessage();
-
-        if (!_effectsCleared)
-        {
-            if (Player != null)
-            {
-                Player.Muffled = false;
-                Player.HeavyBreath = false;
-            }
-
-            if (CameraManager.Exist)
-            {
-                ClearEffects();
-            }
-            _effectsCleared = true;
-        }
-    }
-
-    private void ClearEffects()
-    {
-        var cameraClass = CameraManager.Instance;
-
-        // 1.3.5: EffectsController/NightVision/ThermalVision/VisorEffect/VisorSwitcher 已从
-        // ICameraManager 移到 IEffectsController，且返回类型收窄为接口（IEffectsController 等）；
-        // 具体成员仍在实现类上，而接口引用不是 UnityEngine.Object，所以先取引用再还原具体类型。
-        var effectsController = ((Il2CppObject)cameraClass.EffectsController)?.TryCast<EffectsController>();
-
-        effectsController?.OnGlassesChanged(null, false);
-
-        var bloodOnScreen = effectsController?._bloodOnScreen;
-        if (bloodOnScreen != null)
-        {
-            Destroy(bloodOnScreen);
-        }
-
-        var effectsManagerList = effectsController?._effectAccumulators;
-        if (effectsManagerList != null)
-        {
-            for (var i = 0; i < effectsManagerList.Count; i++)
-            {
-                var effectsManager = effectsManagerList[i];
-                while (effectsManager.ActiveEffects.Count > 0)
-                {
-                    var effect = effectsManager.ActiveEffects[0];
-                    effectsManager.DeleteEffect(effect);
-                }
-            }
-            effectsManagerList.Clear();
-        }
-
-        var wiggleEffect = cameraClass.Camera.gameObject.GetComponent<CC_Wiggle>();
-        if (wiggleEffect != null)
-        {
-            wiggleEffect.enabled = false;
-        }
-
-        var blendEffects = cameraClass.Camera.gameObject.GetComponents<CC_Blend>();
-        if (blendEffects.Length > 0)
-        {
-            foreach (var blendEffect in blendEffects)
-            {
-                blendEffect.enabled = false;
-            }
-        }
-
-        if (effectsController != null)
-        {
-            Destroy(effectsController);
-        }
-
-        var visorEffect = ((Il2CppObject)effectsController?.VisorEffect)?.TryCast<VisorEffect>();
-        if (visorEffect != null)
-        {
-            visorEffect.Clear();
-            Destroy(visorEffect);
-        }
-
-        var visorSwitcher = ((Il2CppObject)effectsController?.VisorSwitcher)?.TryCast<HysteresisFilter>();
-        if (visorSwitcher != null)
-        {
-            visorSwitcher.Deinit();
-            Destroy(visorSwitcher);
-        }
-
-        var nightVision = ((Il2CppObject)effectsController?.NightVision)?.TryCast<BSG.CameraEffects.NightVision>();
-        if (nightVision != null && nightVision.On)
-        {
-            nightVision.Switch(false);
-        }
-
-        var thermalVision = effectsController?._thermalVision;
-        if (thermalVision != null && thermalVision.On)
-        {
-            thermalVision.Switch(false);
-        }
-    }
-
-    private void ShowExtractMessage()
-    {
-        if (FikaPlugin.Instance.Settings.ShowExtractMessage.Value)
-        {
-            var text = FikaPlugin.Instance.Settings.ExtractKey.Value.MainKey.ToString();
-            if (FikaPlugin.Instance.Settings.ExtractKey.Value.Modifiers.Any())
-            {
-                var modifiers = string.Join(" + ", FikaPlugin.Instance.Settings.ExtractKey.Value.Modifiers);
-                text = modifiers + " + " + text;
-            }
-            _extractText = FikaUIGlobals.CreateOverlayText(string.Format(LocaleUtils.UI_EXTRACT_MESSAGE.Localized(), $"'{text}'"));
-        }
-    }
-
-    /// <summary>
-    /// 切换 Freecam 模式
-    /// </summary>
-    public void ToggleCamera()
-    {
-        // 获取我们自己的 Player 实例。为 null 表示我们不在 raid 中
-        if (Player == null)
-        {
-            return;
-        }
-
-        if (!_freeCamScript.IsActive)
-        {
-            SetPlayerToFreecamMode(Player);
-        }
-        else
-        {
-            SetPlayerToFirstPersonMode(Player);
-        }
-    }
-
-    /// <summary>
-    /// 在 raid 部署后恢复正常的本地玩家相机。它被
-    /// SPT 5 的 Fika 倒计时路径使用，该路径不经过
-    /// 原版 LocalGame 的相机拆除流程，可能使自由相机所有者
-    /// 即使在玩家存活时也处于禁用状态。
-    /// </summary>
-    public void ForceFirstPersonView()
-    {
-        if (Player == null)
-        {
-            return;
-        }
-
-        if (_freeCamScript != null && _freeCamScript.IsActive)
-        {
-            SetPlayerToFirstPersonMode(Player);
-            return;
-        }
-
-        if (_gamePlayerOwner != null)
-        {
-            _gamePlayerOwner.enabled = true;
-        }
-
-        if (_freeCamScript != null)
-        {
-            _freeCamScript.IsActive = false;
-            _freeCamScript.transform.SetParent(null);
-        }
-
-        SetExternalCameraControl(Player, false);
-        Player.PointOfView = EPointOfView.FirstPerson;
-        if (Player.PlayerBody != null)
-        {
-            Player.PlayerBody.PointOfView.Value = EPointOfView.FirstPerson;
-        }
-        Player.GetComponent<PlayerCameraController>()?.UpdatePointOfView();
-    }
-
-    public void ToggleSpectateCamera()
-    {
-        if (Player == null)
-        {
-            return;
-        }
-
-        if (!_freeCamScript.IsActive)
-        {
-            var aliveTargets = _freeCamScript.RecalculateAndGetPlayers();
-
-            if (aliveTargets.Count == 0)
-            {
-#if DEBUG
-                FikaGlobals.LogInfo("FreecamController: No players found");
-#endif
-                _freeCamScript.transform.position = _lastKnownPosition;
-                ToggleCamera();
-                return;
-            }
-
-            var fikaPlayer = aliveTargets[0];
-            _freeCamScript.SetCurrentPlayer(fikaPlayer);
-#if DEBUG
-            FikaGlobals.LogInfo("FreecamController: Spectating new target: " + fikaPlayer.Profile.Info.MainProfileNickname);
-#endif
-
-            Player.PointOfView = EPointOfView.ThirdPerson;
-            if (Player.PlayerBody != null)
-            {
-                Player.PlayerBody.PointOfView.Value = EPointOfView.FreeCamera;
-                Player.GetComponent<PlayerCameraController>().UpdatePointOfView();
-            }
-            SetExternalCameraControl(Player, true);
-            _gamePlayerOwner.enabled = false;
-            _freeCamScript.SetActive(true, _extracted);
-
-            _freeCamScript.Attach3rdPerson();
-        }
-    }
-
-    /// <summary>
-    /// 隐藏主界面（生命、耐力、姿态、快捷栏等）
-    /// </summary>
-    private void ToggleUI()
-    {
-        // 检查我们当前是否在 raid 中
-        if (Player == null)
-        {
-            return;
-        }
-
-        if (BattleUI == null || BattleUI.gameObject == null)
-        {
-            return;
-        }
-
-        BattleUI.gameObject.SetActive(_uiHidden);
-        _uiHidden = !_uiHidden;
-    }
-
-    /// <summary>
-    /// 一个把 Player 置于 Freecam 模式的辅助方法
-    /// </summary>
-    /// <param name="localPlayer"></param>
-    private void SetPlayerToFreecamMode(Player localPlayer)
-    {
-        // 我们把玩家设置为第三人称模式
-        // 这意味着我们的角色将完全可见，同时让相机自由移动
-        localPlayer.PointOfView = EPointOfView.ThirdPerson;
-
-        if (localPlayer.PlayerBody != null)
-        {
-            localPlayer.PlayerBody.PointOfView.Value = EPointOfView.FreeCamera;
-            localPlayer.GetComponent<PlayerCameraController>().UpdatePointOfView();
-        }
-
-        SetExternalCameraControl(localPlayer, true);
-        _gamePlayerOwner.enabled = false;
-        _freeCamScript.SetActive(true, _extracted);
-    }
-
-    // 否则 BetterCamController 会在每次 LateUpdate 时把相机吸附到玩家身上。
-    private static void SetExternalCameraControl(Player localPlayer, bool external)
-    {
-        var controller = localPlayer.GetComponent<PlayerCameraController>();
-        if (controller != null)
-        {
-            controller.ExternalControl = external;
-        }
-    }
-
-    /// <summary>
-    /// 一个把玩家视图重置回第一人称的辅助方法
-    /// </summary>
-    /// <param name="localPlayer"></param>
-    private void SetPlayerToFirstPersonMode(Player localPlayer)
-    {
-        // 重新启用 _gamePlayerOwner
-        _gamePlayerOwner.enabled = true;
-        _freeCamScript.SetActive(false, _extracted);
-        SetExternalCameraControl(localPlayer, false);
-
-        localPlayer.PointOfView = EPointOfView.FirstPerson;
-        CameraManager.Instance.SetOcclusionCullingEnabled(new Il2CppSystem.Nullable<bool>(true));
-
-        if (_hasEnabledCulling)
-        {
-            EnableAllCullingObjects();
-        }
-    }
-
-    public void DisableAllCullingObjects()
-    {
-        var count = 0;
-        foreach (var cullingObject in _allCullingObjects)
-        {
-            if (cullingObject.HasEntered)
-            {
-                continue;
-            }
-            count++;
-            cullingObject.SetComponentsEnabled(true);
-        }
-#if DEBUG
-        FikaGlobals.LogWarning($"Enabled {count} Culling Triggers.");
-#endif
-
-        var perfectCullingAdaptiveGrid = FindObjectOfType<PerfectCullingAdaptiveGrid>();
-        if (perfectCullingAdaptiveGrid != null)
-        {
-            if (perfectCullingAdaptiveGrid.RuntimeGroupMapping.Count > 0)
-            {
-                foreach (var sceneGroup in perfectCullingAdaptiveGrid.RuntimeGroupMapping)
-                {
-                    foreach (var bakeGroup in sceneGroup.bakeGroups)
-                    {
-                        if (!bakeGroup.IsEnabled)
-                        {
-                            bakeGroup.IsEnabled = true;
-                            continue;
-                        }
-
-                        _previouslyActiveBakeGroups.Add(bakeGroup);
-                    }
-
-                    sceneGroup.enabled = false;
-                }
-            }
-        }
-
-        _hasEnabledCulling = true;
-    }
-
-    public void EnableAllCullingObjects()
-    {
-        var count = 0;
-        foreach (var cullingObject in _allCullingObjects)
-        {
-            if (cullingObject.HasEntered)
-            {
-                continue;
-            }
-            count++;
-            cullingObject.SetComponentsEnabled(false);
-        }
-#if DEBUG
-        FikaGlobals.LogWarning($"Disabled {count} Culling Triggers.");
-#endif
-
-        var perfectCullingAdaptiveGrid = FindObjectOfType<PerfectCullingAdaptiveGrid>();
-        if (perfectCullingAdaptiveGrid != null)
-        {
-            if (perfectCullingAdaptiveGrid.RuntimeGroupMapping.Count > 0)
-            {
-                foreach (var sceneGroup in perfectCullingAdaptiveGrid.RuntimeGroupMapping)
-                {
-                    sceneGroup.enabled = true;
-
-                    foreach (var bakeGroup in sceneGroup.bakeGroups)
-                    {
-                        if (bakeGroup.IsEnabled && !_previouslyActiveBakeGroups.Contains(bakeGroup))
-                        {
-                            bakeGroup.IsEnabled = false;
-                            continue;
-                        }
-
-                        _previouslyActiveBakeGroups.Remove(bakeGroup);
-                    }
-
-                    _previouslyActiveBakeGroups.Clear();
-                }
-            }
-        }
-
-        _hasEnabledCulling = false;
-    }
-
-    /// <summary>
-    /// 若可用，获取当前的 <see cref="EFT.Player"/> 实例
-    /// </summary>
-    /// <returns>本地 <see cref="EFT.Player"/> 实例；若游戏不在 raid 中则返回 null</returns>
-    private Player GetLocalPlayerFromWorld()
-    {
-        // 如果 GameWorld 实例为 null 或没有 RegisteredPlayers，最可能意味着我们不在 raid 中
-        var gameWorld = Singleton<GameWorld>.Instance;
-        if (gameWorld == null || gameWorld.MainPlayer == null)
-        {
-            return null;
-        }
-
-        // RegisteredPlayers 中的一个会带有 IsYourPlayer 标志，那就是我们自己的 Player 实例
-        return gameWorld.MainPlayer;
-    }
-
-    public void OnDestroy()
-    {
-        CoopGame.MainPlayerExtracted -= MainPlayerExtracted;
-        if (!FikaSingleton<FreeCameraController>.TryRelease(this))
-        {
-            FikaGlobals.LogWarning("Unable to release FreeCameraController singleton");
-        }
-        Destroy(_cameraParent);
-
-        // 如果存在，先销毁 FreeCamScript 再销毁 FreeCamController
-        Destroy(_freeCamScript);
-        if (_extractText != null)
-        {
-            Destroy(_extractText);
-        }
-        Destroy(this);
-    }
+	private EftBattleUIScreen _playerUI;
+
+	private GameObject _cameraParent;
+
+	private bool _isSpectator;
+
+	private FreeCamera _freeCamScript;
+
+	private bool _uiHidden;
+
+	private bool _effectsCleared;
+
+	private GamePlayerOwner _gamePlayerOwner;
+
+	private Vector3 _lastKnownPosition;
+
+	private CoopHandler _coopHandler;
+
+	private TextMeshProUGUI _extractText;
+
+	private bool _extracted;
+
+	private DeathFade _deathFade;
+
+	private bool _deathFadeEnabled;
+
+	private DisablerCullingObjectBase[] _allCullingObjects;
+
+	private System.Collections.Generic.List<PerfectCullingBakeGroup> _previouslyActiveBakeGroups;
+
+	private bool _hasEnabledCulling;
+
+	private System.Action<EDamageType> _diedHandler;
+
+	private bool _diedSubscribed;
+
+	private bool _startDiagnosed;
+
+	private bool _deathFadeInitialized;
+
+	private bool _extractHooked;
+
+	private FikaPlayer Player => Singleton<GameWorld>.Instance?.MainPlayer?.TryCast<FikaPlayer>();
+
+	public bool IsScriptActive
+	{
+		get
+		{
+			if (_freeCamScript != null)
+			{
+				return _freeCamScript.IsActive;
+			}
+			return false;
+		}
+	}
+
+	public Camera CameraMain { get; private set; }
+
+	private EftBattleUIScreen BattleUI
+	{
+		get
+		{
+			if ((UnityEngine.Object)(object)_playerUI == null)
+			{
+				GameObject gameObject = GameObject.Find("BattleUIScreen");
+				if (gameObject == null)
+				{
+					return null;
+				}
+				_playerUI = gameObject.GetComponent<EftBattleUIScreen>();
+				if ((UnityEngine.Object)(object)_playerUI == null)
+				{
+					return null;
+				}
+			}
+			return _playerUI;
+		}
+		set
+		{
+			_playerUI = value;
+		}
+	}
+
+	public FreeCameraController(nint pointer)
+		: base(pointer)
+	{
+	}
+
+	public FreeCameraController()
+		: this(ClassInjector.DerivedConstructorPointer<FreeCameraController>())
+	{
+		ClassInjector.DerivedConstructorBody(this);
+	}
+
+	protected void Awake()
+	{
+		_cameraParent = new GameObject("CameraParent");
+		_cameraParent.GetOrAddComponent<Camera>().enabled = false;
+		_isSpectator = FikaBackendUtils.IsSpectator;
+	}
+
+	private void TrySubscribeDied()
+	{
+		if (_diedSubscribed)
+		{
+			return;
+		}
+		try
+		{
+			FikaPlayer player = Player;
+			if (player == null)
+			{
+				return;
+			}
+			ActiveHealthController activeHealthController = player.ActiveHealthController;
+			if (!(activeHealthController == null))
+			{
+				if (_diedHandler == null)
+				{
+					_diedHandler = MainPlayer_DiedEvent;
+				}
+				activeHealthController.DiedEvent += _diedHandler;
+				_diedSubscribed = true;
+				FikaGlobals.LogWarning("[Freecam] DiedEvent subscribed (spectate chain armed)", "TrySubscribeDied");
+			}
+		}
+		catch (System.Exception ex)
+		{
+			if (!_startDiagnosed)
+			{
+				_startDiagnosed = true;
+				FikaGlobals.LogWarning("[Freecam] could not subscribe DiedEvent: " + ex.GetType().Name + ": " + ex.Message, "TrySubscribeDied");
+			}
+		}
+	}
+
+	private void TryResolveCameraParts()
+	{
+		try
+		{
+			if (CameraMain == null)
+			{
+				ICameraManager instance = CameraManager.Instance;
+				if (instance != null && instance.Camera != null)
+				{
+					CameraMain = instance.Camera;
+				}
+			}
+			if (CameraMain == null)
+			{
+				return;
+			}
+			if (_freeCamScript == null)
+			{
+				_freeCamScript = CameraMain.gameObject.AddComponent<FreeCamera>();
+			}
+			if (_freeCamScript == null)
+			{
+				return;
+			}
+			if ((UnityEngine.Object)(object)_gamePlayerOwner == null)
+			{
+				Player localPlayerFromWorld = GetLocalPlayerFromWorld();
+				if (localPlayerFromWorld != null)
+				{
+					_gamePlayerOwner = localPlayerFromWorld.GetComponentInChildren<GamePlayerOwner>();
+				}
+			}
+			if (!((UnityEngine.Object)(object)_gamePlayerOwner == null))
+			{
+				if (_deathFade == null)
+				{
+					_deathFade = CameraMain.GetComponent<DeathFade>();
+				}
+				if (_deathFade != null && !_deathFadeInitialized)
+				{
+					_deathFade.DisableEffectInstant();
+					_deathFade.enabled = false;
+					_deathFadeInitialized = true;
+				}
+				if (_allCullingObjects == null)
+				{
+					_allCullingObjects = UnityEngine.Object.FindObjectsOfType<DisablerCullingObjectBase>();
+					_previouslyActiveBakeGroups = new System.Collections.Generic.List<PerfectCullingBakeGroup>();
+				}
+				if (_coopHandler == null && CoopHandler.TryGetCoopHandler(out var coopHandler))
+				{
+					_coopHandler = coopHandler;
+				}
+				if (!_extractHooked)
+				{
+					CoopGame.MainPlayerExtracted = (System.Action<FikaPlayer>)System.Delegate.Combine(CoopGame.MainPlayerExtracted, new System.Action<FikaPlayer>(MainPlayerExtracted));
+					_extractHooked = true;
+				}
+			}
+		}
+		catch (System.Exception ex)
+		{
+			if (!_startDiagnosed)
+			{
+				_startDiagnosed = true;
+				FikaGlobals.LogWarning("[Freecam] camera parts not ready yet: " + ex.GetType().Name + ": " + ex.Message, "TryResolveCameraParts");
+			}
+		}
+	}
+
+	protected void Start()
+	{
+		TryResolveCameraParts();
+		TrySubscribeDied();
+	}
+
+	private void MainPlayerExtracted(FikaPlayer player)
+	{
+		if (_extracted)
+		{
+			return;
+		}
+		if (_coopHandler.LocalGameInstance.ExtractedPlayers.Contains(Player.NetId))
+		{
+			Player.ActiveHealthController.DiedEvent -= _diedHandler;
+			_extracted = true;
+			_freeCamScript.Extracted = true;
+			ShowExtractMessage();
+		}
+		if (!_freeCamScript.IsActive)
+		{
+			_freeCamScript.RecalculateOnExtract();
+			ToggleUI();
+			if (FikaPlugin.Instance.Settings.AllowSpectateFreeCam || _isSpectator)
+			{
+				_freeCamScript.transform.position = _lastKnownPosition;
+				ToggleCamera();
+			}
+			else
+			{
+				ToggleSpectateCamera();
+			}
+		}
+		if (!_effectsCleared)
+		{
+			if (Player != null)
+			{
+				Player.Muffled = false;
+				Player.HeavyBreath = false;
+			}
+			if (CameraManager.Exist)
+			{
+				ClearEffects();
+			}
+			_effectsCleared = true;
+		}
+	}
+
+	private void MainPlayer_DiedEvent(EDamageType obj)
+	{
+		FikaGlobals.LogWarning($"[Freecam] DiedEvent fired: damageType={obj}, deathFade={_deathFade != null}, deathFadeEnabled={_deathFadeEnabled}, spectator={_isSpectator}", "MainPlayer_DiedEvent");
+		try
+		{
+			Player.ActiveHealthController.DiedEvent -= _diedHandler;
+		}
+		catch (System.Exception ex)
+		{
+			FikaGlobals.LogWarning("[Freecam] unsubscribe failed: " + ex.GetType().Name + ": " + ex.Message, "MainPlayer_DiedEvent");
+		}
+		if (!_deathFadeEnabled && _deathFade != null)
+		{
+			_deathFade.EnableEffect();
+			_deathFadeEnabled = true;
+		}
+		this.StartCoroutine(DeathRoutine(), "MainPlayer_DiedEvent");
+	}
+
+	protected void Update()
+	{
+		//IL_017c: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0181: Unknown result type (might be due to invalid IL or missing references)
+		TryResolveCameraParts();
+		TrySubscribeDied();
+		if (!_startDiagnosed)
+		{
+			_startDiagnosed = true;
+			FikaGlobals.LogWarning($"[Freecam] first Update: camera={CameraMain != null}, freecam={_freeCamScript != null}, owner={(UnityEngine.Object)(object)_gamePlayerOwner != null}, player={Player != null}, subscribed={_diedSubscribed}", "Update");
+		}
+		if ((UnityEngine.Object)(object)_gamePlayerOwner == null || Player == null || Player.ActiveHealthController == null)
+		{
+			return;
+		}
+		CoopHandler.EQuitState quitState = _coopHandler.QuitState;
+		if (quitState != CoopHandler.EQuitState.Extracted)
+		{
+			_lastKnownPosition = Player.PlayerBones.Neck.position;
+		}
+		if (_extracted && !_freeCamScript.IsActive)
+		{
+			ToggleUI();
+			if (FikaPlugin.Instance.Settings.AllowSpectateFreeCam || _isSpectator)
+			{
+				ToggleCamera();
+			}
+			else
+			{
+				ToggleSpectateCamera();
+			}
+		}
+		KeyboardShortcut value = FikaPlugin.Instance.Settings.FreeCamButton.Value;
+		if (value.IsDown())
+		{
+			if (!FikaPlugin.Instance.Settings.AllowFreeCam)
+			{
+				return;
+			}
+			if (quitState == CoopHandler.EQuitState.None)
+			{
+				ToggleCamera();
+				ToggleUI();
+				return;
+			}
+		}
+		if (quitState == CoopHandler.EQuitState.Extracted)
+		{
+			_ = _extracted;
+		}
+	}
+
+	private IEnumerator DeathRoutine()
+	{
+		FikaGlobals.LogWarning($"[Freecam] DeathRoutine started: spectator={_isSpectator}", "DeathRoutine");
+		if (!_isSpectator)
+		{
+			yield return new WaitSeconds(5f);
+			FikaGlobals.LogWarning("[Freecam] DeathRoutine: 5s wait finished", "DeathRoutine");
+		}
+		if (_deathFade == null)
+		{
+			ICameraManager instance = CameraManager.Instance;
+			if (instance != null && instance.Camera != null)
+			{
+				_deathFade = instance.Camera.GetComponent<DeathFade>();
+			}
+		}
+		if (_deathFade != null)
+		{
+			_deathFade.DisableEffect();
+			_deathFadeEnabled = false;
+			FikaGlobals.LogWarning("[Freecam] DeathRoutine: death fade disabled", "DeathRoutine");
+		}
+		else
+		{
+			FikaGlobals.LogWarning("[Freecam] DeathRoutine: no DeathFade component to disable", "DeathRoutine");
+		}
+		ICameraManager instance2 = CameraManager.Instance;
+		if (instance2 == null || instance2.EffectsController == null)
+		{
+			yield break;
+		}
+		if (instance2.Camera != null)
+		{
+			instance2.Camera.fieldOfView = (int)Singleton<SettingsManager>.Instance.Game.Settings.FieldOfView;
+		}
+		if (_deathFade != null)
+		{
+			_deathFade.DisableEffect();
+		}
+		if (!_freeCamScript.IsActive)
+		{
+			FikaGlobals.LogWarning($"[Freecam] DeathRoutine: switching camera (allowSpectateFreeCam={FikaPlugin.Instance.Settings.AllowSpectateFreeCam}, spectator={_isSpectator})", "DeathRoutine");
+			ToggleUI();
+			if (FikaPlugin.Instance.Settings.AllowSpectateFreeCam || _isSpectator)
+			{
+				ToggleCamera();
+				if (_isSpectator)
+				{
+					_freeCamScript.CycleSpectatePlayers();
+				}
+			}
+			else
+			{
+				ToggleSpectateCamera();
+			}
+		}
+		ShowExtractMessage();
+		if (!_effectsCleared)
+		{
+			if (Player != null)
+			{
+				Player.Muffled = false;
+				Player.HeavyBreath = false;
+			}
+			if (CameraManager.Exist)
+			{
+				ClearEffects();
+			}
+			_effectsCleared = true;
+		}
+	}
+
+	private void ClearEffects()
+	{
+		ICameraManager instance = CameraManager.Instance;
+		EffectsController effectsController = ((Il2CppObjectBase)instance.EffectsController)?.TryCast<EffectsController>();
+		effectsController?.OnGlassesChanged(null, isActive: false);
+		BloodOnScreen bloodOnScreen = effectsController?._bloodOnScreen;
+		if (bloodOnScreen != null)
+		{
+			UnityEngine.Object.Destroy(bloodOnScreen);
+		}
+		Il2CppSystem.Collections.Generic.List<EffectsController.EffectAccumulator> list = effectsController?._effectAccumulators;
+		if (list != null)
+		{
+			for (int i = 0; i < list.Count; i++)
+			{
+				EffectsController.EffectAccumulator effectAccumulator = list[i];
+				while (effectAccumulator.ActiveEffects.Count > 0)
+				{
+					IHealthEffect effect = effectAccumulator.ActiveEffects[0];
+					effectAccumulator.DeleteEffect(effect);
+				}
+			}
+			list.Clear();
+		}
+		CC_Wiggle component = instance.Camera.gameObject.GetComponent<CC_Wiggle>();
+		if (component != null)
+		{
+			component.enabled = false;
+		}
+		Il2CppArrayBase<CC_Blend> components = instance.Camera.gameObject.GetComponents<CC_Blend>();
+		if (components.Length > 0)
+		{
+			foreach (CC_Blend item in components)
+			{
+				item.enabled = false;
+			}
+		}
+		if (effectsController != null)
+		{
+			UnityEngine.Object.Destroy(effectsController);
+		}
+		VisorEffect visorEffect = ((Il2CppObjectBase)(effectsController?.VisorEffect))?.TryCast<VisorEffect>();
+		if (visorEffect != null)
+		{
+			visorEffect.Clear();
+			UnityEngine.Object.Destroy(visorEffect);
+		}
+		HysteresisFilter hysteresisFilter = ((Il2CppObjectBase)(effectsController?.VisorSwitcher))?.TryCast<HysteresisFilter>();
+		if (hysteresisFilter != null)
+		{
+			hysteresisFilter.Deinit();
+			UnityEngine.Object.Destroy(hysteresisFilter);
+		}
+		NightVision nightVision = ((Il2CppObjectBase)(effectsController?.NightVision))?.TryCast<NightVision>();
+		if (nightVision != null && nightVision.On)
+		{
+			nightVision.Switch(on: false);
+		}
+		ThermalVision thermalVision = effectsController?._thermalVision;
+		if (thermalVision != null && thermalVision.On)
+		{
+			thermalVision.Switch(on: false);
+		}
+	}
+
+	private void ShowExtractMessage()
+	{
+		//IL_0028: Unknown result type (might be due to invalid IL or missing references)
+		//IL_002d: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0053: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0058: Unknown result type (might be due to invalid IL or missing references)
+		//IL_007b: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0080: Unknown result type (might be due to invalid IL or missing references)
+		if (FikaPlugin.Instance.Settings.ShowExtractMessage.Value)
+		{
+			KeyboardShortcut value = FikaPlugin.Instance.Settings.ExtractKey.Value;
+			string text = value.MainKey.ToString();
+			value = FikaPlugin.Instance.Settings.ExtractKey.Value;
+			if (value.Modifiers.Any())
+			{
+				value = FikaPlugin.Instance.Settings.ExtractKey.Value;
+				text = string.Join(" + ", value.Modifiers) + " + " + text;
+			}
+			_extractText = FikaUIGlobals.CreateOverlayText(string.Format("F_UI_ExtractMessage".Localized(), "'" + text + "'"));
+		}
+	}
+
+	public void ToggleCamera()
+	{
+		if (!(Player == null))
+		{
+			if (!_freeCamScript.IsActive)
+			{
+				SetPlayerToFreecamMode(Player);
+			}
+			else
+			{
+				SetPlayerToFirstPersonMode(Player);
+			}
+		}
+	}
+
+	public void ForceFirstPersonView()
+	{
+		if (Player == null)
+		{
+			return;
+		}
+		if (_freeCamScript != null && _freeCamScript.IsActive)
+		{
+			SetPlayerToFirstPersonMode(Player);
+			return;
+		}
+		if ((UnityEngine.Object)(object)_gamePlayerOwner != null)
+		{
+			((Behaviour)(object)_gamePlayerOwner).enabled = true;
+		}
+		if (_freeCamScript != null)
+		{
+			_freeCamScript.IsActive = false;
+			_freeCamScript.transform.SetParent(null);
+		}
+		SetExternalCameraControl(Player, external: false);
+		Player.PointOfView = EPointOfView.FirstPerson;
+		if (Player.PlayerBody != null)
+		{
+			Player.PlayerBody.PointOfView.Value = EPointOfView.FirstPerson;
+		}
+		Player.GetComponent<PlayerCameraController>()?.UpdatePointOfView();
+	}
+
+	public void ToggleSpectateCamera()
+	{
+		if (Player == null || _freeCamScript.IsActive)
+		{
+			return;
+		}
+		System.Collections.Generic.List<FikaPlayer> list = _freeCamScript.RecalculateAndGetPlayers();
+		if (list.Count == 0)
+		{
+			_freeCamScript.transform.position = _lastKnownPosition;
+			ToggleCamera();
+			return;
+		}
+		FikaPlayer currentPlayer = list[0];
+		_freeCamScript.SetCurrentPlayer(currentPlayer);
+		Player.PointOfView = EPointOfView.ThirdPerson;
+		if (Player.PlayerBody != null)
+		{
+			Player.PlayerBody.PointOfView.Value = EPointOfView.FreeCamera;
+			Player.GetComponent<PlayerCameraController>().UpdatePointOfView();
+		}
+		SetExternalCameraControl(Player, external: true);
+		((Behaviour)(object)_gamePlayerOwner).enabled = false;
+		_freeCamScript.SetActive(active: true, _extracted);
+		_freeCamScript.Attach3rdPerson();
+	}
+
+	private void ToggleUI()
+	{
+		if (!(Player == null) && !((UnityEngine.Object)(object)BattleUI == null) && !(((Component)(object)BattleUI).gameObject == null))
+		{
+			((Component)(object)BattleUI).gameObject.SetActive(_uiHidden);
+			_uiHidden = !_uiHidden;
+		}
+	}
+
+	private void SetPlayerToFreecamMode(Player localPlayer)
+	{
+		localPlayer.PointOfView = EPointOfView.ThirdPerson;
+		if (localPlayer.PlayerBody != null)
+		{
+			localPlayer.PlayerBody.PointOfView.Value = EPointOfView.FreeCamera;
+			localPlayer.GetComponent<PlayerCameraController>().UpdatePointOfView();
+		}
+		SetExternalCameraControl(localPlayer, external: true);
+		((Behaviour)(object)_gamePlayerOwner).enabled = false;
+		_freeCamScript.SetActive(active: true, _extracted);
+	}
+
+	private static void SetExternalCameraControl(Player localPlayer, bool external)
+	{
+		PlayerCameraController component = localPlayer.GetComponent<PlayerCameraController>();
+		if (component != null)
+		{
+			component.ExternalControl = external;
+		}
+	}
+
+	private void SetPlayerToFirstPersonMode(Player localPlayer)
+	{
+		((Behaviour)(object)_gamePlayerOwner).enabled = true;
+		_freeCamScript.SetActive(active: false, _extracted);
+		SetExternalCameraControl(localPlayer, external: false);
+		localPlayer.PointOfView = EPointOfView.FirstPerson;
+		CameraManager.Instance.SetOcclusionCullingEnabled(new Il2CppSystem.Nullable<bool>(value: true));
+		if (_hasEnabledCulling)
+		{
+			EnableAllCullingObjects();
+		}
+	}
+
+	public void DisableAllCullingObjects()
+	{
+		int num = 0;
+		DisablerCullingObjectBase[] allCullingObjects = _allCullingObjects;
+		foreach (DisablerCullingObjectBase disablerCullingObjectBase in allCullingObjects)
+		{
+			if (!disablerCullingObjectBase.HasEntered)
+			{
+				num++;
+				disablerCullingObjectBase.SetComponentsEnabled(hasEntered: true);
+			}
+		}
+		PerfectCullingAdaptiveGrid perfectCullingAdaptiveGrid = UnityEngine.Object.FindObjectOfType<PerfectCullingAdaptiveGrid>();
+		if (perfectCullingAdaptiveGrid != null && perfectCullingAdaptiveGrid.RuntimeGroupMapping.Count > 0)
+		{
+			foreach (PerfectCullingCrossSceneGroup item in perfectCullingAdaptiveGrid.RuntimeGroupMapping)
+			{
+				foreach (PerfectCullingBakeGroup bakeGroup in item.bakeGroups)
+				{
+					if (!bakeGroup.IsEnabled)
+					{
+						bakeGroup.IsEnabled = true;
+					}
+					else
+					{
+						_previouslyActiveBakeGroups.Add(bakeGroup);
+					}
+				}
+				item.enabled = false;
+			}
+		}
+		_hasEnabledCulling = true;
+	}
+
+	public void EnableAllCullingObjects()
+	{
+		int num = 0;
+		DisablerCullingObjectBase[] allCullingObjects = _allCullingObjects;
+		foreach (DisablerCullingObjectBase disablerCullingObjectBase in allCullingObjects)
+		{
+			if (!disablerCullingObjectBase.HasEntered)
+			{
+				num++;
+				disablerCullingObjectBase.SetComponentsEnabled(hasEntered: false);
+			}
+		}
+		PerfectCullingAdaptiveGrid perfectCullingAdaptiveGrid = UnityEngine.Object.FindObjectOfType<PerfectCullingAdaptiveGrid>();
+		if (perfectCullingAdaptiveGrid != null && perfectCullingAdaptiveGrid.RuntimeGroupMapping.Count > 0)
+		{
+			foreach (PerfectCullingCrossSceneGroup item in perfectCullingAdaptiveGrid.RuntimeGroupMapping)
+			{
+				item.enabled = true;
+				foreach (PerfectCullingBakeGroup bakeGroup in item.bakeGroups)
+				{
+					if (bakeGroup.IsEnabled && !_previouslyActiveBakeGroups.Contains(bakeGroup))
+					{
+						bakeGroup.IsEnabled = false;
+					}
+					else
+					{
+						_previouslyActiveBakeGroups.Remove(bakeGroup);
+					}
+				}
+				_previouslyActiveBakeGroups.Clear();
+			}
+		}
+		_hasEnabledCulling = false;
+	}
+
+	private Player GetLocalPlayerFromWorld()
+	{
+		GameWorld instance = Singleton<GameWorld>.Instance;
+		if (instance == null || instance.MainPlayer == null)
+		{
+			return null;
+		}
+		return instance.MainPlayer;
+	}
+
+	public void OnDestroy()
+	{
+		CoopGame.MainPlayerExtracted = (System.Action<FikaPlayer>)System.Delegate.Remove(CoopGame.MainPlayerExtracted, new System.Action<FikaPlayer>(MainPlayerExtracted));
+		if (!FikaSingleton<FreeCameraController>.TryRelease(this))
+		{
+			FikaGlobals.LogWarning("Unable to release FreeCameraController singleton", "OnDestroy");
+		}
+		UnityEngine.Object.Destroy(_cameraParent);
+		UnityEngine.Object.Destroy(_freeCamScript);
+		if (_extractText != null)
+		{
+			UnityEngine.Object.Destroy(_extractText);
+		}
+		UnityEngine.Object.Destroy(this);
+	}
 }
-
-

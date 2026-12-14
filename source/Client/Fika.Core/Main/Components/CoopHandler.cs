@@ -1,12 +1,15 @@
-using EFT.Communications;
 using System;
 using System.Collections;
 using System.Collections.Generic;
 using System.Threading.Tasks;
+using BepInEx.Configuration;
+using BepInEx.Core.Logging.Interpolation;
 using BepInEx.Logging;
 using Comfort.Common;
 using Diz.Jobs;
 using EFT;
+using EFT.Communications;
+using EFT.HealthSystem;
 using EFT.InventoryLogic;
 using EFT.UI;
 using Fika.Core.Main.GameMode;
@@ -14,881 +17,1133 @@ using Fika.Core.Main.ObservedClasses;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
 using Fika.Core.Networking;
+using Fika.Core.Networking.LiteNetLib;
+using Fika.Core.Networking.LiteNetLib.Utils;
 using Fika.Core.Networking.Packets.Generic;
 using Fika.Core.Networking.Packets.Generic.SubPackets;
+using Fika.Core.Networking.Packets.Player.Common;
 using Fika.Core.Networking.Packets.Player.Common.SubPackets;
+using Il2CppInterop.Runtime.Injection;
+using Il2CppSystem.Collections.Generic;
+using Il2CppSystem.Threading;
+using UnityEngine;
 
 namespace Fika.Core.Main.Components;
 
-/// <summary>
-/// CoopHandler 负责 raid 中的大部分生成逻辑，例如其他玩家或 AI。它还负责本地玩家的撤离。
-/// </summary>
-public class CoopHandler : MonoBehaviour
+public class CoopHandler(nint pointer) : MonoBehaviour(pointer)
 {
-    public CoopHandler(System.IntPtr pointer) : base(pointer) { }
-
-
-    public CoopHandler() : this(Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorPointer<CoopHandler>())
-    {
-        Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorBody(this);
-    }
-
-    #region Fields/Properties
-    /// <summary>
-    /// 本地 <see cref="CoopGame"/> 实例的引用
-    /// </summary>
-    public IFikaGame LocalGameInstance { get; internal set; }
-    /// <summary>
-    /// raid 会话的 ID
-    /// </summary>
-    public string ServerId { get; internal set; }
-    /// <summary>
-    /// 本地 <see cref="FikaPlayer"/> 玩家的引用
-    /// </summary>
-    public FikaPlayer MyPlayer { get; internal set; }
-    /// <summary>
-    /// <see cref="CoopHandler"/> 是否应在 <see cref="Update"/> 期间同步并生成 profile
-    /// </summary>
-    public bool ShouldSync { get; set; }
-    /// <summary>
-    /// 键 = <see cref="FikaPlayer.NetId"/>、值 = <see cref="FikaPlayer"/> 的字典
-    /// </summary>
-    public Dictionary<int, FikaPlayer> Players { get; internal set; }
-    /// <summary>
-    /// 以 <see cref="FikaPlayer"/> 形式表示的所有人类玩家
-    /// </summary>
-    public List<FikaPlayer> HumanPlayers { get; internal set; }
-    /// <summary>
-    /// 人类玩家的数量
-    /// </summary>
-    public int AmountOfHumans
-    {
-        get
-        {
-            return HumanPlayers.Count;
-        }
-    }
-    /// <summary>
-    /// 已撤离的 <see cref="FikaPlayer.NetId"/> 列表
-    /// </summary>
-    public List<int> ExtractedPlayers { get; internal set; }
-    /// <summary>
-    /// 返回当前的 <see cref="EQuitState"/>
-    /// </summary>
-    public EQuitState QuitState
-    {
-        get
-        {
-            // 出错？
-            if (LocalGameInstance == null || MyPlayer == null)
-            {
-                return EQuitState.None;
-            }
-
-            // 我们还活着吗
-            if (!MyPlayer.HealthController.IsAlive)
-            {
-                return EQuitState.Dead;
-            }
-
-            // 我们已经撤离了吗
-            if (LocalGameInstance.ExtractedPlayers.Contains(MyPlayer.NetId))
-            {
-                return EQuitState.Extracted;
-            }
-
-            return EQuitState.None;
-        }
-    }
-
-    private ManualLogSource _logger;
-    /// <summary>
-    /// 按 <see cref="FikaPlayer.NetId"/> 索引的所有已排队玩家的列表
-    /// </summary>
-    private List<int> _queuedPlayers;
-    private readonly Dictionary<int, SpawnObject> _pendingPlayerStates = [];
-    /// <summary>
-    /// 包含所有待生成玩家的 <see cref="SpawnObject"/> 队列
-    /// </summary>
-    private Queue<SpawnObject> _spawnQueue;
-    private bool _isClient;
-    private float _charSyncCounter;
-    private bool _requestQuitGame;
-    /// <summary>在世界存在之前到达、并被保留在生成队列中的 profile（见 QueueProfile）。</summary>
-    private int _profilesQueuedBeforeWorld;
-    #endregion
-
-    public static bool TryGetCoopHandler(out CoopHandler coopHandler)
-    {
-        coopHandler = null;
-        var networkManager = FikaSingleton<IFikaNetworkManager>.Instance;
-        if (networkManager != null)
-        {
-            coopHandler = networkManager.CoopHandler;
-            return true;
-        }
-
-        return false;
-    }
-
-    public static string GetServerId()
-    {
-        var networkManager = FikaSingleton<IFikaNetworkManager>.Instance;
-        if (networkManager != null && networkManager.CoopHandler != null)
-        {
-            return networkManager.CoopHandler.ServerId;
-        }
-
-        return FikaBackendUtils.GroupId;
-    }
-
-    public void CleanUpForTransit()
-    {
-        // (analysis/transit-reload-oom) 本组件 —— 以及拥有它的网络管理器 —— 会有意
-        // 在 transit 中存活下来，因此这里持有的每个引用都会随之存活。其中有两个直接指向
-        // 正在被替换的那场 raid，它们会在下面被丢弃，而不是被带进下一场：
-        // 旧 world 的 observed 玩家，以及旧 world 的本地玩家。
-        var network = FikaSingleton<IFikaNetworkManager>.Instance;
-        var observed = network?.ObservedPlayers;
-        var droppedPlayers = observed?.Count ?? 0;
-        if (droppedPlayers > 0)
-        {
-            // 该列表每帧由存活的网络管理器（FikaClient.Update）驱动，因此一个
-            // 陈旧条目不只是被钉住的 Player 对象 —— 它是一个正在被驱动的、已销毁的玩家。
-            // 新的 world 会重新加入它生成的每一个玩家（CoopHandler.SpawnObservedPlayer）。
-            observed.Clear();
-        }
-
-        ShouldSync = false;
-        Players.Clear();
-        HumanPlayers.Clear();
-        ExtractedPlayers.Clear();
-        _queuedPlayers.Clear();
-        _pendingPlayerStates.Clear();
-        _spawnQueue.Clear();
-        LocalGameInstance = null;
-        _requestQuitGame = false;
-        MyPlayer = null;
-        _charSyncCounter = 0f;
-        var queuedBeforeWorld = _profilesQueuedBeforeWorld;
-        _profilesQueuedBeforeWorld = 0;
-        if (_isClient)
-        {
-            var client = FikaSingleton<FikaClient>.Instance;
-            if (client != null)
-            {
-                client.FikaClientWorld = null;
-                // 新 raid 创建它的玩家时，NetManagerUtils.SetupGameVariables 会重新设置这两者；
-                // 换挡窗口内所有读取它们的代码都受 LocalGameInstance/world 门控。
-                client.MyPlayer = null;
-            }
-        }
-
-    }
-
-    /// <summary>
-    /// 检查所有人类玩家是否都已死亡/倒地
-    /// </summary>
-    /// <returns>若所有人都已死亡则为 <see langword="true"/>；否则为 <see langword="false"/></returns>
-    public bool AreAllHumanPlayersDead()
-    {
-        var deadPlayers = 0;
-        for (var i = 0; i < HumanPlayers.Count; i++)
-        {
-            var player = HumanPlayers[i];
-            if (player.IsYourPlayer)
-            {
-                continue;
-            }
-
-            if (!player.HealthController.IsAlive || player.Downed)
-            {
-                deadPlayers++;
-            }
-        }
-
-        return deadPlayers >= (AmountOfHumans - 1);
-    }
-
-    protected void Awake()
-    {
-        _logger = Logger.CreateLogSource("CoopHandler");
-        _spawnQueue = new(50);
-        _queuedPlayers = [];
-        Players = [];
-        HumanPlayers = [];
-        ExtractedPlayers = [];
-        ShouldSync = false;
-        _charSyncCounter = 0f;
-        _isClient = FikaBackendUtils.IsClient;
-    }
-
-    /// <summary>
-    /// (analysis/perf-round2) co-op handler 的逐帧工作是帧开销探针的一个槽位。
-    /// </summary>
-    protected void Update()
-    {
-        
-        try
-        {
-            UpdateMeasured();
-        }
-        finally
-        {
-            
-        }
-    }
-
-    private void UpdateMeasured()
-    {
-        if (LocalGameInstance == null)
-        {
-            return;
-        }
-
-        if (ShouldSync)
-        {
-            if (_spawnQueue.Count > 0)
-            {
-                var spawn = _spawnQueue.Dequeue();
-                _logger.LogInfo($"Spawning queued player: netId={spawn.NetId}, profile={spawn.Profile?.ProfileId}, isAI={spawn.IsAI}");
-                if (spawn.QueuedBeforeWorld)
-                {
-                    // 该 profile 等待了 world：记录等了多久，这样将来某次运行可以显示
-                    // world 未就绪的窗口是否仍然长到值得关注。
-                    spawn.QueuedBeforeWorld = false;
-                }
-                MainThreadDispatcher.RunAsync(() => SpawnPlayer(spawn).AsTask()).Forget();
-            }
-
-            if (!_isClient)
-            {
-                foreach (var human in HumanPlayers)
-                {
-                    if (human.TryCast<ObservedPlayer>() is not { } observed || !observed.Downed || observed.HasDied ||
-                        observed.CaptureRevivalState().BleedoutRemaining != 0) continue;
-                    var death = new EFT.HealthSystem.SyncHealthPacket
-                    {
-                        SyncType = EFT.HealthSystem.SyncHealthPacket.ESyncType.IsAlive
-                    };
-                    var data = death.Data;
-                    var alive = data.IsAlive;
-                    alive.IsAlive = false;
-                    alive.DamageType = EDamageType.Undefined;
-                    data.IsAlive = alive;
-                    death.Data = data;
-                    observed.SetupCorpseSyncPacket(death);
-                    observed.NetworkHealthController.IsAlive = true;
-                    observed.NetworkHealthController.HandleSyncPacket(death);
-                }
-                _charSyncCounter += Time.unscaledDeltaTime;
-                var waitTime = LocalGameInstance.GameController.GameInstance.Status == GameStatus.Started ? 15 : 5;
-                if (_charSyncCounter > waitTime)
-                {
-                    _charSyncCounter = 0f;
-                    if (Players == null)
-                    {
-                        return;
-                    }
-
-                    SyncPlayersWithClients();
-                }
-            }
-        }
-
-        FikaFinalMissionDirector.Tick();
-        ProcessQuitting();
-    }
-
-    private void SyncPlayersWithClients()
-    {
-        FikaSingleton<IFikaNetworkManager>.Instance.SendGenericPacket(EGenericSubPacketType.CharacterSync,
-            CharacterSyncPacket.FromValue(Players), true);
-    }
-
-    protected void OnDestroy()
-    {
-        _pendingPlayerStates.Clear();
-        Players.Clear();
-        HumanPlayers.Clear();
-    }
-
-    public void ReInitInteractables()
-    {
-        Singleton<GameWorld>.Instance.World.RegisterNetworkInteractionObjects(null);
-    }
-
-    /// <summary>
-    /// 负责处理退出当前活动游戏会话的各种方式
-    /// </summary>
-    private void ProcessQuitting()
-    {
-        if (FikaPlugin.Instance.Settings.ExtractKey.Value.IsDown())
-        {
-            RequestQuit();
-        }
-    }
-
-    /// <summary>使用与已配置热键相同的状态检查与 peer 检查来请求撤离。</summary>
-    public void RequestQuit()
-    {
-        if (FikaFinalMissionDirector.DeferStop) return;
-        var quitState = QuitState;
-        if (quitState == EQuitState.None || _requestQuitGame)
-        {
-            return;
-        }
-
-        ConsoleScreen.Log("Attempting to extract!");
-        _logger.LogInfo("Attempting to extract!");
-
-        _requestQuitGame = true;
-        var fikaGame = LocalGameInstance;
-
-        var isPlayerAlive = MyPlayer.ActiveHealthController.IsAlive;
-        var exitLocation = isPlayerAlive ? fikaGame.ExitLocation : null;
-
-        // 客户端逻辑
-        if (_isClient)
-        {
-            fikaGame.Stop(MyPlayer.ProfileId, fikaGame.ExitStatus, exitLocation, 0);
-            return;
-        }
-
-        // 主机逻辑
-        var server = FikaSingleton<FikaServer>.Instance;
-        var peers = server.NetServer.ConnectedPeersCount;
-
-        if (fikaGame.ExitStatus == ExitStatus.Transit && HumanPlayers.Count <= 1)
-        {
-            fikaGame.Stop(MyPlayer.ProfileId, fikaGame.ExitStatus, exitLocation, 0);
-            return;
-        }
-
-        if (peers > 0)
-        {
-            NotificationManager.DisplayWarningNotification(LocaleUtils.HOST_CANNOT_EXTRACT.Localized());
-            _requestQuitGame = false;
-            return;
-        }
-
-        var recentDisconnect = server.TimeSinceLastPeerDisconnected > DateTime.Now.AddSeconds(-5);
-        if (server.HasHadPeer && recentDisconnect)
-        {
-            NotificationManager.DisplayWarningNotification(LocaleUtils.HOST_WAIT_5_SECONDS.Localized());
-            _requestQuitGame = false;
-            return;
-        }
-
-        fikaGame.Stop(MyPlayer.ProfileId, fikaGame.ExitStatus, exitLocation, 0);
-    }
-
-    private async ValueTask SpawnPlayer(SpawnObject spawnObject)
-    {
-        try
-        {
-            await SpawnPlayerCore(spawnObject);
-            _logger.LogInfo($"Spawned queued player: netId={spawnObject.NetId}, profile={spawnObject.Profile?.ProfileId}");
-        }
-        catch (Exception exception)
-        {
-            _logger.LogError($"Failed to spawn queued player netId={spawnObject.NetId}: {exception}");
-            throw;
-        }
-        finally
-        {
-            if (_pendingPlayerStates.TryGetValue(spawnObject.NetId, out var current) && ReferenceEquals(current, spawnObject))
-            {
-                _queuedPlayers.Remove(spawnObject.NetId);
-                _pendingPlayerStates.Remove(spawnObject.NetId);
-            }
-        }
-    }
-
-    /// <summary>
-    /// raid 进入运行状态后，一次玩家生成会为其 prefab 池等待多久。
-    /// </summary>
-    private const int PrefabLoadTimeoutMs = 120000;
-
-    internal bool QueueSpawningPlayerState(Fika.Core.Networking.Packets.Player.Common.CommonPlayerPacket packet)
-    {
-        if (!_pendingPlayerStates.TryGetValue(packet.NetId, out var spawn)) return false;
-        // 在接收时更新计时器，这样 bundle 加载无法延长流血倒计时
-        // 或救援暂停。它们的视觉状态在玩家创建之后再应用。
-        if (packet.SubPacket is DownedSyncPacket downed)
-        {
-            if (!spawn.DeathPending) spawn.RevivalClock.Restore(downed.State);
-            return true;
-        }
-        if (packet.SubPacket is RevivingPlayerPacket reviving)
-        {
-            if (!spawn.DeathPending) spawn.RevivalClock.SetReviving(reviving.Reviving, reviving.Nickname, FikaPlugin.Instance.Settings.ReviveConfig.ReviveTime);
-            return true;
-        }
-        if (packet.SubPacket is RevivedPlayerPacket)
-        {
-            var state = spawn.RevivalClock.Capture();
-            if (!spawn.DeathPending && state.Downed && state.BleedoutRemaining != 0) spawn.RevivalClock.SetDowned(false, 0);
-            return true;
-        }
-        if (packet.SubPacket is HealthSyncPacket health &&
-            health.Packet.SyncType == EFT.HealthSystem.SyncHealthPacket.ESyncType.IsAlive && !health.Packet.Data.IsAlive.IsAlive)
-            spawn.DeathPending = true;
-        // 报文实例是池化的。在本机 prefab/双手创建让出期间，请保留序列化后的字节，
-        // 绝不要保留对被回收子报文的引用。
-        var writer = new NetDataWriter();
-        packet.Serialize(writer);
-        spawn.PendingPackets.Add(writer.CopyData());
-        return true;
-    }
-
-    private async ValueTask SpawnPlayerCore(SpawnObject spawnObject)
-    {
-        var spawningWorld = Singleton<GameWorld>.Instance;
-        var spawningGame = LocalGameInstance;
-        if (spawnObject.Profile == null)
-        {
-            _logger.LogError("SpawnPlayer: Profile was null!");
-            _queuedPlayers.Remove(spawnObject.NetId);
-            return;
-        }
-
-        foreach (IPlayer player in Singleton<GameWorld>.Instance.AllPlayersEverExisted)
-        {
-            if (player.ProfileId == spawnObject.Profile.ProfileId)
-            {
-                return;
-            }
-        }
-
-        var allPrefabPaths = new Il2CppSystem.Collections.Generic.List<ResourceKey>();
-        foreach (var path in spawnObject.Profile.GetAllPrefabPaths(!spawnObject.IsAI))
-            allPrefabPaths.Add(path);
-        if (allPrefabPaths.Count == 0)
-        {
-            _logger.LogError($"SpawnPlayer::{spawnObject.Profile.Info.Nickname}::PrefabPaths are empty!");
-            return;
-        }
-
-        await JobScheduler.Yield().AsManaged();
-        // 中途走进一场已经在运行的 raid 的玩家，不能去等已配置的（低）加载优先级：
-        // raid 再也不会进入空闲状态，因此那个 bundle 任务
-        // 永远不会被拾起，生成会永远挂住。
-        var raidAlreadyRunning = FikaSingleton<IFikaGame>.Instance?.GameController?.RaidStarted == true;
-        // 在一场运行中的 raid 里，"Local" 程序集类型永远不会完成它的池任务，
-        // 这就是为什么后加入者的 prefab（例如玩家 scav 的躯体，
-        // wild_body.bundle）一直未被加载，生成会以
-        // "wild_body.bundle is not loaded" 失败。raid 中期的加载使用 online 程序集
-        // 类型和一般优先级，与世界对象生成器完全一致。
-        var assemblyType = raidAlreadyRunning
-            ? ObjectsFactory.AssemblyType.Online
-            : ObjectsFactory.AssemblyType.Local;
-        var priority = raidAlreadyRunning
-            ? JobYieldPriority.General
-            : FikaPlugin.Instance.Settings.LoadPriority.Value.ToLoadPriorty();
-        _logger.LogInfo($"SpawnPlayerCore:: loading {allPrefabPaths.Count} prefabs for netId={spawnObject.NetId} " +
-            $"(raidStarted={raidAlreadyRunning})");
-        
-        try
-        {
-            var loadTask = Singleton<ObjectsFactory>.Instance.LoadBundlesAndCreatePools(ObjectsFactory.PoolsCategory.Raid,
-                assemblyType, allPrefabPaths, priority,
-                null, new Il2CppSystem.Threading.CancellationToken()).AsManaged();
-            // 绝不要在无上限的情况下等待池任务。一个挂起的任务会让整个生成 —— 以及随之而来的
-            // peer.Player 绑定 —— 无法完成，
-            // 而那个客户端的每个玩法报文（库存操作、
-            // 拾取、收益）随后都会被主机拒绝，而玩家
-            // 体验到的就是客户端在拾起东西的那一刻卡死。
-            // 如果加载没有及时完成，生成会带着已经驻留的内容
-            // 继续下去；失败会被记录，并在客户端再次宣告其角色时
-            // 重试。
-            var finished = await Task.WhenAny(loadTask, Task.Delay(PrefabLoadTimeoutMs));
-            if (finished != loadTask)
-            {
-                _logger.LogWarning($"SpawnPlayerCore:: the prefab load for netId={spawnObject.NetId} did not " +
-                    $"finish within {PrefabLoadTimeoutMs} ms, continuing with the resident prefabs");
-            }
-            else
-            {
-                await loadTask;
-            }
-
-            _logger.LogInfo($"SpawnPlayerCore:: prefabs ready for netId={spawnObject.NetId}");
-        }
-        catch (OperationCanceledException)
-        {
-            _logger.LogError($"SpawnPlayer::{spawnObject.Profile.Info.Nickname}::Load Cancelled");
-            return;
-        }
-        catch (Exception ex)
-        {
-            _logger.LogError($"SpawnPlayer::{spawnObject.Profile.Info.Nickname}::Load Failed: {ex}");
-            return;
-        }
-        await JobScheduler.Yield().AsManaged();
-
-        if (spawningWorld == null || Singleton<GameWorld>.Instance?.Pointer != spawningWorld.Pointer ||
-            LocalGameInstance != spawningGame) return;
-        _logger.LogInfo($"SpawnPlayerCore:: creating the observed player for netId={spawnObject.NetId}");
-        var otherPlayer = await SpawnObservedPlayer(spawnObject);
-        _logger.LogInfo($"SpawnPlayerCore:: observed player for netId={spawnObject.NetId} is {(otherPlayer == null ? "null" : "ready")}");
-        
-        if (otherPlayer == null) return;
-
-        var revival = spawnObject.RevivalClock.Capture();
-        if (revival.Downed)
-        {
-            otherPlayer.ToggleDowned(true);
-            if (revival.RevivePauseRemaining > 0)
-                otherPlayer.ToggleRevive(true, revival.ReviverNickname);
-        }
-        else if (!revival.IsAlive)
-        {
-            otherPlayer.OnDead(EDamageType.Undefined);
-            otherPlayer.NetworkHealthController.IsAlive = false;
-        }
-        otherPlayer.RevivalClock.Restore(revival);
-        for (var i = 0; i < spawnObject.PendingPackets.Count; i++)
-        {
-            var pending = new Fika.Core.Networking.Packets.Player.Common.CommonPlayerPacket();
-            try
-            {
-                pending.Deserialize(new NetDataReader(spawnObject.PendingPackets[i]));
-                pending.Execute(otherPlayer);
-            }
-            finally { pending.Clear(); }
-        }
-        spawnObject.PendingPackets.Clear();
-
-        if (FikaBackendUtils.IsServer)
-        {
-            if (LocalGameInstance != null)
-            {
-                var botController = (FikaSingleton<IFikaGame>.Instance.GameController as HostGameController)?.BotsController;
-                if (botController != null)
-                {
-                    // 启动协程，因为 botController 有时可能需要一段时间才能启动……
-#if DEBUG
-                    _logger.LogInfo("Starting AddClientToBotEnemies routine.");
-#endif
-                    Fika.Core.Il2CppCoroutineExtensions.StartCoroutine(this, AddClientToBotEnemies(botController, otherPlayer));
-                }
-                else
-                {
-                    _logger.LogError("botController was null when trying to add player to enemies!");
-                }
-            }
-            else
-            {
-                _logger.LogError("LocalGameInstance was null when trying to add player to enemies!");
-            }
-        }
-
-        _queuedPlayers.Remove(spawnObject.NetId);
-    }
-
-    /// <summary>
-    /// 一次最多允许多少个 profile 在生成队列中等待。一旦 ShouldSync 被设置，队列每帧消费一个 profile，
-    /// 因此这只对突发情况有意义 —— 而超出该上限的突发会被上报，
-    /// 而不是无上限地增长。
-    /// </summary>
-    private const int MaxQueuedProfiles = 256;
-
-    /// <summary>
-    /// 把一个 profile（玩家或 AI）排入生成队列。
-    ///
-    /// world 可能确实还不存在：transit 会替换 world 对象，而一个已经
-    /// 完成自身加载的 peer，可能会在本机的 world 仍在创建时宣告它的角色 ——
-    /// 而客户端的 world 比主机的 raid 启动要*更晚*创建。这个方法以前
-    /// 会用 "QueueProfile::GameWorld was null, not queuing" 丢掉这样的 profile（在
-    /// 2026-10-11 18:58 那次客户端运行中有 10 次）：该 peer 的角色从未被生成，之后每条
-    /// 针对它的命令都失败了，例如主机的 AI 传送命令
-    /// （"Could not find 20..29 to teleport"，LogOutput.log:2727-2736，共 10 行）。
-    ///
-    /// 现在改为保留该 profile。生成泵只在 ShouldSync 被设置时运行，而
-    /// CoopGame.InitPlayer 是在 world 存在之后才设置它，因此排队的 profile 恰好在
-    /// 能够生成时才被生成，绝不会更早。只有在 world 缺失期间才会跳过依赖 world 的重复检查；
-    /// SpawnPlayerCore 会在生成时针对 AllPlayersEverExisted 再检查一次。
-    /// </summary>
-    public void QueueProfile(Profile profile, byte[] healthByteArray, Vector3 position, int netId, bool isAlive, bool isAI, MongoID firstId, ushort firstOperationId, bool isZombie, MongoID? itemId,
-        EHandsControllerType controllerType = EHandsControllerType.None, RevivalState? revivalState = null, bool isStationary = false)
-    {
-        var gameWorld = Singleton<GameWorld>.Instance;
-        if (gameWorld != null)
-        {
-            foreach (IPlayer player in gameWorld.AllPlayersEverExisted)
-            {
-                if (player.ProfileId == profile.ProfileId)
-                {
-                    _logger.LogInfo($"QueueProfile::Skipped {profile.ProfileId} (netId {netId}), the profile already exists in the world");
-                    return;
-                }
-            }
-        }
-        else
-        {
-            _profilesQueuedBeforeWorld++;
-        }
-
-        if (_queuedPlayers.Contains(netId) && !Players.ContainsKey(netId))
-        {
-            if (_pendingPlayerStates.ContainsKey(netId))
-            {
-                _logger.LogInfo($"QueueProfile::Skipped netId {netId} for {profile.ProfileId}, it is already queued");
-                return;
-            }
-
-            // (2026-10-17) 该 net id 被标记为已排队，但并没有挂起的生成对象对应它：这正是
-            // 在应用某个宣告的过程中队列被清空时，一次 world 换挡留下的痕迹。把陈旧
-            // 标记当作"已排队"会让该 peer 在 raid 余下的时间里一直没有玩家（每个
-            // proceed 请求都被回答 "unbound player"），因此这个标记被
-            // 丢弃，profile 会被重新排队。
-            _queuedPlayers.Remove(netId);
-            LoadSync.Warn("CoopHandler.QueueProfile",
-                "netId " + netId + " was marked as queued without a pending spawn (" + profile.ProfileId
-                + "): the stale mark is cleared and the profile is queued again");
-        }
-
-        if (_spawnQueue.Count >= MaxQueuedProfiles)
-        {
-            // 把 net id 还回去，否则 CheckIds（CharacterSync 的应答）会认为这个
-            // 玩家正在路上，从而再也不向主机索要该角色。
-            _queuedPlayers.Remove(netId);
-            LoadSync.Warn("CoopHandler.QueueProfile",
-                "the spawn queue is full (" + MaxQueuedProfiles + "): netId=" + netId + ", profile=" + profile.ProfileId
-                + " is dropped and un-queued so the host's character list can re-request it");
-            return;
-        }
-
-        if (!_queuedPlayers.Contains(netId))
-        {
-            _queuedPlayers.Add(netId);
-        }
-#if DEBUG
-        _logger.LogInfo($"Queueing profile: {profile.Nickname}, {profile.ProfileId}");
-#endif
-        SpawnObject spawnObject = new(profile, position, isAlive, isAI, netId, firstId, firstOperationId, isZombie);
-        spawnObject.QueuedBeforeWorld = gameWorld == null;
-        spawnObject.QueuedAt = UnityEngine.Time.realtimeSinceStartup;
-        spawnObject.RevivalClock.Restore(revivalState ?? new RevivalState { IsAlive = isAlive, BleedoutRemaining = -1f });
-        spawnObject.IsStationary = isStationary;
-        _pendingPlayerStates[netId] = spawnObject;
-        if (controllerType != EHandsControllerType.None)
-        {
-            spawnObject.ControllerType = controllerType;
-            if (itemId is not null)
-            {
-                spawnObject.ItemId = itemId;
-            }
-        }
-        if (healthByteArray != null)
-        {
-            spawnObject.HealthBytes = healthByteArray;
-        }
-        _spawnQueue.Enqueue(spawnObject);
-    }
-
-    private async ValueTask<ObservedPlayer> SpawnObservedPlayer(SpawnObject spawnObject)
-    {
-        var isAi = spawnObject.IsAI;
-        var profile = spawnObject.Profile;
-        var position = spawnObject.Position;
-        var netId = spawnObject.NetId;
-        var firstId = spawnObject.CurrentId;
-        var firstOperationId = spawnObject.FirstOperationId;
-        var healthBytes = spawnObject.HealthBytes;
-        var isZombie = spawnObject.IsZombie;
-
-        // 处理玩家上的空字节
-        if (!isAi && (spawnObject.HealthBytes == null || spawnObject.HealthBytes.Length == 0))
-        {
-            healthBytes = profile.Health.SerializeHealthInfo();
-        }
-
-        var gameWorld = Singleton<GameWorld>.Instance;
-
-        if (isAi) // spawn underground until everyone has loaded the AI
-        {
-            position = new(0f, -5000f, 0f);
-        }
-
-        profile.SetSpawnedInSession((profile.Info.Side == EPlayerSide.Savage || FikaPlugin.Instance.Settings.PMCFoundInRaid) && isAi);
-        if (profile.Info.Side != EPlayerSide.Savage)
-        {
-            var backpack = profile.Inventory.Equipment.GetSlot(EquipmentSlot.Backpack).ContainedItem;
-            if (backpack != null)
-            {
-                foreach (var item in backpack.GetAllItems())
-                {
-                    if (item != backpack)
-                    {
-                        item.SpawnedInSession = true;
-                    }
-                }
-            }
-
-            var armband = profile.Inventory.Equipment.GetSlot(EquipmentSlot.ArmBand).ContainedItem;
-            if (armband != null)
-            {
-                armband.SpawnedInSession = false;
-            }
-
-            var melee = profile.Inventory.Equipment.GetSlot(EquipmentSlot.Scabbard).ContainedItem;
-            if (melee != null)
-            {
-                melee.SpawnedInSession = false;
-            }
-        }
-
-        var otherPlayer = await ObservedPlayer.CreateObservedPlayer(gameWorld, netId, position, Quaternion.identity, "Player",
-            isAi ? "Bot_" : $"Player_{profile.Nickname}_", EPointOfView.ThirdPerson, profile, healthBytes, isAi,
-            EUpdateQueue.Update, Player.EUpdateMode.Manual, Player.EUpdateMode.Auto,
-            AppEnvironment.Config.CharacterController.ObservedPlayerMode,
-            FikaGlobals.GetOtherPlayerSensitivity, FikaGlobals.GetOtherPlayerSensitivity, ObservedViewFilter.Default,
-            firstId, firstOperationId, isZombie);
-
-        if (otherPlayer == null)
-        {
-            return null;
-        }
-
-        FikaSingleton<IFikaNetworkManager>.Instance.ObservedPlayers.Add(otherPlayer);
-#if DEBUG
-        _logger.LogInfo($"SpawnObservedPlayer: {profile.GetCorrectedNickname()} spawning with NetId {netId} at [{position.x:F1}, {position.y:F1}, {position.z:F1}]");
-#endif
-
-        if (!Players.ContainsKey(netId))
-        {
-            Players.Add(netId, otherPlayer);
-        }
-        else
-        {
-            _logger.LogError($"Trying to add {otherPlayer.Profile.Nickname} to list of players but it was already there!");
-        }
-
-        if (!isAi)
-        {
-            HumanPlayers.Add(otherPlayer);
-        }
-
-        foreach (var player in Players.Values)
-        {
-            if (player.TryCast<ObservedPlayer>() == null)
-            {
-                continue;
-            }
-
-            var playerCollider = otherPlayer.GetCharacterControllerCommon().GetCollider();
-            var otherCollider = player.GetCharacterControllerCommon().GetCollider();
-
-            if (playerCollider != null && otherCollider != null)
-            {
-                PhysicsExtensions.IgnoreCollision(playerCollider, otherCollider);
-            }
-        }
-
-        otherPlayer.InitObservedPlayer();
-
-        var controllerType = spawnObject.ControllerType;
-        var itemId = spawnObject.ItemId;
-        var isStationary = spawnObject.IsStationary;
-        if (controllerType != EHandsControllerType.None)
-        {
-            if (controllerType != EHandsControllerType.Empty && (itemId is null || itemId.Equals(new MongoID())))
-            {
-                _logger.LogError($"CreateLocalPlayer: ControllerType was not Empty but itemId was default! ControllerType: {controllerType}");
-            }
-            else
-            {
-                otherPlayer.SpawnHandsController(controllerType, itemId, isStationary);
-            }
-        }
-        return otherPlayer;
-    }
-
-    private IEnumerator AddClientToBotEnemies(BotsController botController, LocalPlayer playerToAdd)
-    {
-        var coopGame = LocalGameInstance;
-        _logger.LogInfo($"AddClientToBotEnemies: {playerToAdd.Profile.GetCorrectedNickname()}");
-        while (coopGame.GameController.GameInstance.Status != GameStatus.Running && !botController.IsEnable)
-        {
-            yield return null;
-        }
-
-        while (botController.BotSpawner == null)
-        {
-            yield return null;
-        }
-
-#if DEBUG
-        _logger.LogInfo($"Adding Client {playerToAdd.Profile.GetCorrectedNickname()} to enemy list");
-#endif
-        botController.AddActivePLayer(playerToAdd);
-
-        var found = false;
-
-        for (var i = 0; i < botController.BotSpawner.PlayersCount; i++)
-        {
-            if (botController.BotSpawner.GetPlayer(i) == playerToAdd)
-            {
-                found = true;
-                break;
-            }
-        }
-
-        if (found)
-        {
-#if DEBUG
-            _logger.LogInfo($"Verified that {playerToAdd.Profile.GetCorrectedNickname()} was added to the enemy list.");
-#endif
-            yield break;
-        }
-
-        _logger.LogError($"Failed to add {playerToAdd.Profile.GetCorrectedNickname()} to the enemy list.");
-    }
-
-    public void CheckIds(List<int> playerIds, List<int> missingIds)
-    {
-        foreach (var netId in playerIds)
-        {
-            if (!_queuedPlayers.Contains(netId) && !Players.ContainsKey(netId))
-            {
-                missingIds.Add(netId);
-            }
-        }
-    }
-
-    /// <summary>
-    /// 你的角色或游戏为退出（Quit）所处的状态。
-    /// </summary>
-    public enum EQuitState
-    {
-        None = -1,
-        Dead,
-        Extracted
-    }
-
-    public sealed class SpawnObject(Profile profile, Vector3 position, bool isAlive, bool isAI, int netId, MongoID currentId, ushort firstOperationId, bool isZombie)
-    {
-        public Profile Profile = profile;
-        public Vector3 Position = position;
-        public bool IsAlive = isAlive;
-        public bool IsAI = isAI;
-        public int NetId = netId;
-        public MongoID CurrentId = currentId;
-        public ushort FirstOperationId = firstOperationId;
-        public EHandsControllerType ControllerType;
-        public MongoID ItemId;
-        public bool IsStationary;
-        public byte[] HealthBytes;
-        public bool IsZombie = isZombie;
-        internal readonly RevivalStateClock RevivalClock = new();
-        internal readonly List<byte[]> PendingPackets = [];
-        internal bool DeathPending;
-        /// <summary>当该 profile 在游戏世界存在之前就被排队时为 true（见 QueueProfile）。</summary>
-        internal bool QueuedBeforeWorld;
-        /// <summary>它被排队的时刻，供生成泵写出的 [LoadSync] 行使用。</summary>
-        internal float QueuedAt;
-    }
+	public enum EQuitState
+	{
+		None = -1,
+		Dead,
+		Extracted
+	}
+
+	public sealed class SpawnObject(Profile profile, Vector3 position, bool isAlive, bool isAI, int netId, MongoID currentId, ushort firstOperationId, bool isZombie)
+	{
+		public Profile Profile = profile;
+
+		public Vector3 Position = position;
+
+		public bool IsAlive = isAlive;
+
+		public bool IsAI = isAI;
+
+		public int NetId = netId;
+
+		public MongoID CurrentId = currentId;
+
+		public ushort FirstOperationId = firstOperationId;
+
+		public EHandsControllerType ControllerType;
+
+		public MongoID ItemId;
+
+		public bool IsStationary;
+
+		public byte[] HealthBytes;
+
+		public bool IsZombie = isZombie;
+
+		internal readonly RevivalStateClock RevivalClock = new RevivalStateClock();
+
+		internal readonly System.Collections.Generic.List<byte[]> PendingPackets = new System.Collections.Generic.List<byte[]>();
+
+		internal bool DeathPending;
+
+		internal bool QueuedBeforeWorld;
+
+		internal float QueuedAt;
+	}
+
+	private ManualLogSource _logger;
+
+	private System.Collections.Generic.List<int> _queuedPlayers;
+
+	private readonly System.Collections.Generic.Dictionary<int, SpawnObject> _pendingPlayerStates = new System.Collections.Generic.Dictionary<int, SpawnObject>();
+
+	private System.Collections.Generic.Queue<SpawnObject> _spawnQueue;
+
+	private bool _isClient;
+
+	private float _charSyncCounter;
+
+	private bool _requestQuitGame;
+
+	private bool _quitAfterExtractLogged;
+
+	private int _profilesQueuedBeforeWorld;
+
+	private string _lastCharacterTableSignature;
+
+	private const int PrefabLoadTimeoutMs = 120000;
+
+	private const int MaxQueuedProfiles = 256;
+
+	public IFikaGame LocalGameInstance { get; internal set; }
+
+	public string ServerId { get; internal set; }
+
+	public FikaPlayer MyPlayer { get; internal set; }
+
+	public bool ShouldSync { get; set; }
+
+	public System.Collections.Generic.Dictionary<int, FikaPlayer> Players { get; internal set; }
+
+	public System.Collections.Generic.List<FikaPlayer> HumanPlayers { get; internal set; }
+
+	public int AmountOfHumans => HumanPlayers.Count;
+
+	public System.Collections.Generic.List<int> ExtractedPlayers { get; internal set; }
+
+	public EQuitState QuitState
+	{
+		get
+		{
+			if (LocalGameInstance == null || MyPlayer == null)
+			{
+				return EQuitState.None;
+			}
+			if (!MyPlayer.HealthController.IsAlive)
+			{
+				return EQuitState.Dead;
+			}
+			if (LocalGameInstance.ExtractedPlayers.Contains(MyPlayer.NetId))
+			{
+				return EQuitState.Extracted;
+			}
+			return EQuitState.None;
+		}
+	}
+
+	public CoopHandler()
+		: this(ClassInjector.DerivedConstructorPointer<CoopHandler>())
+	{
+		ClassInjector.DerivedConstructorBody(this);
+	}
+
+	public static bool TryGetCoopHandler(out CoopHandler coopHandler)
+	{
+		coopHandler = null;
+		IFikaNetworkManager instance = FikaSingleton<IFikaNetworkManager>.Instance;
+		if (instance != null)
+		{
+			coopHandler = instance.CoopHandler;
+			return true;
+		}
+		return false;
+	}
+
+	public static string GetServerId()
+	{
+		IFikaNetworkManager instance = FikaSingleton<IFikaNetworkManager>.Instance;
+		if (instance != null && instance.CoopHandler != null)
+		{
+			return instance.CoopHandler.ServerId;
+		}
+		return FikaBackendUtils.GroupId;
+	}
+
+	public void CleanUpForTransit()
+	{
+		System.Collections.Generic.List<ObservedPlayer> list = FikaSingleton<IFikaNetworkManager>.Instance?.ObservedPlayers;
+		if ((list?.Count ?? 0) > 0)
+		{
+			list.Clear();
+		}
+		ShouldSync = false;
+		Players.Clear();
+		HumanPlayers.Clear();
+		ExtractedPlayers.Clear();
+		_queuedPlayers.Clear();
+		_pendingPlayerStates.Clear();
+		_spawnQueue.Clear();
+		LocalGameInstance = null;
+		_requestQuitGame = false;
+		MyPlayer = null;
+		_charSyncCounter = 0f;
+		_ = _profilesQueuedBeforeWorld;
+		_profilesQueuedBeforeWorld = 0;
+		if (_isClient)
+		{
+			FikaClient instance = FikaSingleton<FikaClient>.Instance;
+			if (instance != null)
+			{
+				instance.FikaClientWorld = null;
+				instance.MyPlayer = null;
+			}
+		}
+	}
+
+	public bool AreAllHumanPlayersDead()
+	{
+		int num = 0;
+		for (int i = 0; i < HumanPlayers.Count; i++)
+		{
+			FikaPlayer fikaPlayer = HumanPlayers[i];
+			if (!fikaPlayer.IsYourPlayer && (!fikaPlayer.HealthController.IsAlive || fikaPlayer.Downed))
+			{
+				num++;
+			}
+		}
+		return num >= AmountOfHumans - 1;
+	}
+
+	protected void Awake()
+	{
+		_logger = BepInEx.Logging.Logger.CreateLogSource("CoopHandler");
+		_spawnQueue = new System.Collections.Generic.Queue<SpawnObject>(50);
+		_queuedPlayers = new System.Collections.Generic.List<int>();
+		Players = new System.Collections.Generic.Dictionary<int, FikaPlayer>();
+		HumanPlayers = new System.Collections.Generic.List<FikaPlayer>();
+		ExtractedPlayers = new System.Collections.Generic.List<int>();
+		ShouldSync = false;
+		_charSyncCounter = 0f;
+		_isClient = FikaBackendUtils.IsClient;
+	}
+
+	protected void Update()
+	{
+		UpdateMeasured();
+	}
+
+	private void UpdateMeasured()
+	{
+		if (LocalGameInstance == null)
+		{
+			return;
+		}
+		if (ShouldSync)
+		{
+			if (_spawnQueue.Count > 0)
+			{
+				SpawnObject spawn = _spawnQueue.Dequeue();
+				ManualLogSource logger = _logger;
+				BepInExInfoLogInterpolatedStringHandler bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(47, 3, out var isEnabled);
+				if (isEnabled)
+				{
+					bepInExInfoLogInterpolatedStringHandler.AppendLiteral("Spawning queued player: netId=");
+					bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawn.NetId);
+					bepInExInfoLogInterpolatedStringHandler.AppendLiteral(", profile=");
+					bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawn.Profile?.ProfileId);
+					bepInExInfoLogInterpolatedStringHandler.AppendLiteral(", isAI=");
+					bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawn.IsAI);
+				}
+				logger.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+				if (spawn.QueuedBeforeWorld)
+				{
+					spawn.QueuedBeforeWorld = false;
+				}
+				MainThreadDispatcher.RunAsync(() => SpawnPlayer(spawn).AsTask()).Forget();
+			}
+			if (!_isClient)
+			{
+				foreach (FikaPlayer humanPlayer in HumanPlayers)
+				{
+					ObservedPlayer observedPlayer = humanPlayer.TryCast<ObservedPlayer>();
+					if ((object)observedPlayer != null && observedPlayer.Downed && !observedPlayer.HasDied && observedPlayer.CaptureRevivalState().BleedoutRemaining == 0f)
+					{
+						SyncHealthPacket syncHealthPacket = new SyncHealthPacket
+						{
+							SyncType = SyncHealthPacket.ESyncType.IsAlive
+						};
+						SyncHealthPacket.NetworkSyncHealthDataUnion data = syncHealthPacket.Data;
+						SyncHealthPacket.SyncIsAlive isAlive = data.IsAlive;
+						isAlive.IsAlive = false;
+						isAlive.DamageType = EDamageType.Undefined;
+						data.IsAlive = isAlive;
+						syncHealthPacket.Data = data;
+						observedPlayer.SetupCorpseSyncPacket(syncHealthPacket);
+						observedPlayer.NetworkHealthController.IsAlive = true;
+						observedPlayer.NetworkHealthController.HandleSyncPacket(syncHealthPacket);
+					}
+				}
+				_charSyncCounter += Time.unscaledDeltaTime;
+				float num = ((LocalGameInstance.GameController.GameInstance.Status == GameStatus.Started) ? 15f : 1f);
+				if (_charSyncCounter > num)
+				{
+					_charSyncCounter = 0f;
+					if (Players == null)
+					{
+						return;
+					}
+					SyncPlayersWithClients();
+				}
+			}
+		}
+		FikaFinalMissionDirector.Tick();
+		ProcessQuitting();
+	}
+
+	public void RequestCharacterResync()
+	{
+		if (Players != null)
+		{
+			SyncPlayersWithClients();
+		}
+	}
+
+	private void SyncPlayersWithClients()
+	{
+		System.Collections.Generic.List<int> list = new System.Collections.Generic.List<int>();
+		foreach (int key in Players.Keys)
+		{
+			list.Add(key);
+		}
+		list.Sort();
+		string text = string.Join(",", list);
+		if (!string.Equals(text, _lastCharacterTableSignature, StringComparison.Ordinal))
+		{
+			_lastCharacterTableSignature = text;
+			ManualLogSource logger = _logger;
+			BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(136, 2, out var isEnabled);
+			if (isEnabled)
+			{
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[CharSync] host broadcasts its character table to every client: ");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(list.Count);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" entr(ies) ");
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("netIds=[");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(text);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("] (a client only ever receives what is in this table)");
+			}
+			logger.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+		}
+		FikaSingleton<IFikaNetworkManager>.Instance.SendGenericPacket(EGenericSubPacketType.CharacterSync, CharacterSyncPacket.FromValue(Players), broadcast: true);
+	}
+
+	protected void OnDestroy()
+	{
+		_pendingPlayerStates.Clear();
+		Players.Clear();
+		HumanPlayers.Clear();
+	}
+
+	public void ReInitInteractables()
+	{
+		Singleton<GameWorld>.Instance.World.RegisterNetworkInteractionObjects();
+	}
+
+	private void ProcessQuitting()
+	{
+		//IL_007e: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0083: Unknown result type (might be due to invalid IL or missing references)
+		//IL_0017: Unknown result type (might be due to invalid IL or missing references)
+		//IL_001c: Unknown result type (might be due to invalid IL or missing references)
+		KeyboardShortcut value;
+		if (!_isClient)
+		{
+			value = FikaPlugin.Instance.Settings.ForceKickKey.Value;
+			if (value.IsDown())
+			{
+				int value2 = ForceKickAllPeers("hotkey");
+				NotifyExtractBlocked($"已踢出 {value2} 个客机，现在可以按 F8 撤离", "force-kick");
+				return;
+			}
+		}
+		value = FikaPlugin.Instance.Settings.ExtractKey.Value;
+		if (!value.IsDown())
+		{
+			return;
+		}
+		bool isEnabled;
+		try
+		{
+			FikaPlayer myPlayer = MyPlayer;
+			ManualLogSource logger = _logger;
+			BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(71, 5, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[ExtractKey] pressed: quitState=");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(QuitState);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(", requested=");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(_requestQuitGame);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(", ");
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("client=");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(_isClient);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(", player=");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted((myPlayer == null) ? "null" : "ok");
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(", ");
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("health=");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted((myPlayer != null && myPlayer.ActiveHealthController != null) ? "ok" : "null");
+			}
+			logger.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+		}
+		catch (Exception ex)
+		{
+			ManualLogSource logger2 = _logger;
+			BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(34, 2, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[ExtractKey] diagnostic failed: ");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(ex.GetType().Name);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(": ");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(ex.Message);
+			}
+			logger2.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+		}
+		try
+		{
+			RequestQuit();
+		}
+		catch (Exception ex2)
+		{
+			ManualLogSource logger3 = _logger;
+			BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(34, 2, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[ExtractKey] RequestQuit threw: ");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(ex2.GetType().Name);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(": ");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(ex2.Message);
+			}
+			logger3.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+		}
+	}
+
+	public void RequestQuit()
+	{
+		if (FikaFinalMissionDirector.DeferStop)
+		{
+			return;
+		}
+		EQuitState quitState = QuitState;
+		if (quitState == EQuitState.None || _requestQuitGame)
+		{
+			return;
+		}
+		if (quitState == EQuitState.Extracted && _isClient && FikaPlugin.Instance.Settings.AutoExtract.Value)
+		{
+			if (!_quitAfterExtractLogged)
+			{
+				_quitAfterExtractLogged = true;
+				_logger.LogWarning("[ExtractKey] ignoring the extract key on this client: this player has already extracted and the client's raid is already ending; a second Stop would end the same raid twice");
+			}
+			return;
+		}
+		ConsoleScreen.Log("Attempting to extract!");
+		_logger.LogInfo("Attempting to extract!");
+		_requestQuitGame = true;
+		IFikaGame localGameInstance = LocalGameInstance;
+		string exitName = (MyPlayer.ActiveHealthController.IsAlive ? localGameInstance.ExitLocation : null);
+		if (_isClient)
+		{
+			localGameInstance.Stop(MyPlayer.ProfileId, localGameInstance.ExitStatus, exitName);
+			return;
+		}
+		FikaServer instance = FikaSingleton<FikaServer>.Instance;
+		int connectedPeersCount = instance.NetServer.ConnectedPeersCount;
+		if (localGameInstance.ExitStatus == ExitStatus.Transit && HumanPlayers.Count <= 1)
+		{
+			localGameInstance.Stop(MyPlayer.ProfileId, localGameInstance.ExitStatus, exitName);
+			return;
+		}
+		if (((connectedPeersCount > 0 && instance.ConnectedPeersNotExtracted() != 0) ? 1 : 0) > (false ? 1 : 0))
+		{
+			NotifyExtractBlocked("F_Client_HostCannotExtract".Localized(), "仍有玩家在线");
+			_requestQuitGame = false;
+			return;
+		}
+		if (connectedPeersCount > 0)
+		{
+			_logger.LogWarning($"[ExtractKey] host is leaving although {connectedPeersCount} peer(s) are still connected: " + "every one of them has already extracted, so none of them needs this raid any more");
+		}
+		bool flag = instance.TimeSinceLastPeerDisconnected > DateTime.Now.AddSeconds(-5.0);
+		if (instance.HasHadPeer & flag)
+		{
+			NotifyExtractBlocked("F_Client_Wait5Seconds".Localized(), "队友刚断线等 5 秒");
+			_requestQuitGame = false;
+		}
+		else
+		{
+			localGameInstance.Stop(MyPlayer.ProfileId, localGameInstance.ExitStatus, exitName);
+		}
+	}
+
+	public int ForceKickAllPeers(string reason)
+	{
+		int num = 0;
+		bool isEnabled;
+		try
+		{
+			FikaServer instance = FikaSingleton<FikaServer>.Instance;
+			if (instance == null || instance.NetServer == null)
+			{
+				return 0;
+			}
+			BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler;
+			foreach (NetPeer item in instance.NetServer)
+			{
+				if (item == null)
+				{
+					continue;
+				}
+				NetPeer netPeer = item;
+				try
+				{
+					ManualLogSource logger = _logger;
+					bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(51, 3, out isEnabled);
+					if (isEnabled)
+					{
+						bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[ForceKick] disconnecting peer ");
+						bepInExWarningLogInterpolatedStringHandler.AppendFormatted(netPeer.Id);
+						bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" (silent ");
+						bepInExWarningLogInterpolatedStringHandler.AppendFormatted(netPeer.TimeSinceLastPacket / 1000f, "0.0");
+						bepInExWarningLogInterpolatedStringHandler.AppendLiteral("s, reason=");
+						bepInExWarningLogInterpolatedStringHandler.AppendFormatted(reason);
+						bepInExWarningLogInterpolatedStringHandler.AppendLiteral(")");
+					}
+					logger.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+					netPeer.Disconnect();
+					num++;
+				}
+				catch (Exception ex)
+				{
+					ManualLogSource logger2 = _logger;
+					bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(47, 3, out isEnabled);
+					if (isEnabled)
+					{
+						bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[ForceKick] peer ");
+						bepInExWarningLogInterpolatedStringHandler.AppendFormatted(netPeer.Id);
+						bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" could not be disconnected: ");
+						bepInExWarningLogInterpolatedStringHandler.AppendFormatted(ex.GetType().Name);
+						bepInExWarningLogInterpolatedStringHandler.AppendLiteral(": ");
+						bepInExWarningLogInterpolatedStringHandler.AppendFormatted(ex.Message);
+					}
+					logger2.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+				}
+			}
+			ManualLogSource logger3 = _logger;
+			bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(69, 2, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[ForceKick] ");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(num);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" peer(s) disconnected (reason=");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(reason);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("); the host can extract now");
+			}
+			logger3.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+		}
+		catch (Exception ex2)
+		{
+			ManualLogSource logger4 = _logger;
+			BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(22, 2, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("[ForceKick] failed: ");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(ex2.GetType().Name);
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral(": ");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(ex2.Message);
+			}
+			logger4.LogError(bepInExErrorLogInterpolatedStringHandler);
+		}
+		return num;
+	}
+
+	private void NotifyExtractBlocked(string message, string reason)
+	{
+		try
+		{
+			NotificationManager.DisplayWarningNotification(message);
+		}
+		catch (Exception ex)
+		{
+			ManualLogSource logger = _logger;
+			BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(27, 2, out var isEnabled);
+			if (isEnabled)
+			{
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[Exfil] 弹提示失败(已忽略) reason=");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(reason);
+				bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" ");
+				bepInExWarningLogInterpolatedStringHandler.AppendFormatted(ex.Message);
+			}
+			logger.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+		}
+	}
+
+	private async ValueTask SpawnPlayer(SpawnObject spawnObject)
+	{
+		bool isEnabled;
+		try
+		{
+			await SpawnPlayerCore(spawnObject);
+			ManualLogSource logger = _logger;
+			BepInExInfoLogInterpolatedStringHandler bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(39, 2, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExInfoLogInterpolatedStringHandler.AppendLiteral("Spawned queued player: netId=");
+				bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+				bepInExInfoLogInterpolatedStringHandler.AppendLiteral(", profile=");
+				bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawnObject.Profile?.ProfileId);
+			}
+			logger.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+		}
+		catch (Exception t)
+		{
+			ManualLogSource logger2 = _logger;
+			BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(38, 2, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("Failed to spawn queued player netId=");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral(": ");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(t);
+			}
+			logger2.LogError(bepInExErrorLogInterpolatedStringHandler);
+			throw;
+		}
+		finally
+		{
+			if (_pendingPlayerStates.TryGetValue(spawnObject.NetId, out var value) && value == spawnObject)
+			{
+				_queuedPlayers.Remove(spawnObject.NetId);
+				_pendingPlayerStates.Remove(spawnObject.NetId);
+			}
+		}
+	}
+
+	private void RegisterExistingPlayer(SpawnObject spawnObject, IPlayer player)
+	{
+		try
+		{
+			if (Players.ContainsKey(spawnObject.NetId))
+			{
+				FikaPlayer fikaPlayer = Players[spawnObject.NetId];
+				if (fikaPlayer != null && fikaPlayer.ProfileId != spawnObject.Profile.ProfileId)
+				{
+					ManualLogSource logger = _logger;
+					BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(89, 3, out var isEnabled);
+					if (isEnabled)
+					{
+						bepInExErrorLogInterpolatedStringHandler.AppendLiteral("[CharSync] netId=");
+						bepInExErrorLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+						bepInExErrorLogInterpolatedStringHandler.AppendLiteral(" is already taken by ");
+						bepInExErrorLogInterpolatedStringHandler.AppendFormatted(fikaPlayer.ProfileId);
+						bepInExErrorLogInterpolatedStringHandler.AppendLiteral(" on this ");
+						bepInExErrorLogInterpolatedStringHandler.AppendLiteral("machine, so ");
+						bepInExErrorLogInterpolatedStringHandler.AppendFormatted(spawnObject.Profile.ProfileId);
+						bepInExErrorLogInterpolatedStringHandler.AppendLiteral(" cannot be registered under it");
+					}
+					logger.LogError(bepInExErrorLogInterpolatedStringHandler);
+				}
+			}
+			else if (!(player is FikaPlayer fikaPlayer2))
+			{
+				_logger.LogWarning("[CharSync] the player of " + spawnObject.Profile.ProfileId + " exists in the world but is not a Fika player; it stays unregistered");
+			}
+			else
+			{
+				Players.Add(spawnObject.NetId, fikaPlayer2);
+				if (!spawnObject.IsAI && !HumanPlayers.Contains(fikaPlayer2))
+				{
+					HumanPlayers.Add(fikaPlayer2);
+				}
+				_logger.LogWarning($"[CharSync] the player of netId={spawnObject.NetId} ({spawnObject.Profile.ProfileId}, isAI={spawnObject.IsAI}) was already in the world but had not been registered; registered it now so the " + "load barrier can count it");
+			}
+		}
+		catch (Exception ex)
+		{
+			_logger.LogWarning($"[CharSync] registering the existing player of netId={spawnObject.NetId} failed: " + ex.Message);
+		}
+	}
+
+	internal bool QueueSpawningPlayerState(CommonPlayerPacket packet)
+	{
+		if (!_pendingPlayerStates.TryGetValue(packet.NetId, out var value))
+		{
+			return false;
+		}
+		if (packet.SubPacket is DownedSyncPacket downedSyncPacket)
+		{
+			if (!value.DeathPending)
+			{
+				value.RevivalClock.Restore(downedSyncPacket.State);
+			}
+			return true;
+		}
+		if (packet.SubPacket is RevivingPlayerPacket revivingPlayerPacket)
+		{
+			if (!value.DeathPending)
+			{
+				value.RevivalClock.SetReviving(revivingPlayerPacket.Reviving, revivingPlayerPacket.Nickname, FikaPlugin.Instance.Settings.ReviveConfig.ReviveTime);
+			}
+			return true;
+		}
+		if (packet.SubPacket is RevivedPlayerPacket)
+		{
+			RevivalState revivalState = value.RevivalClock.Capture();
+			if (!value.DeathPending && revivalState.Downed && revivalState.BleedoutRemaining != 0f)
+			{
+				value.RevivalClock.SetDowned(downed: false, 0f);
+			}
+			return true;
+		}
+		if (packet.SubPacket is HealthSyncPacket healthSyncPacket && healthSyncPacket.Packet.SyncType == SyncHealthPacket.ESyncType.IsAlive && !healthSyncPacket.Packet.Data.IsAlive.IsAlive)
+		{
+			value.DeathPending = true;
+		}
+		NetDataWriter netDataWriter = new NetDataWriter();
+		packet.Serialize(netDataWriter);
+		value.PendingPackets.Add(netDataWriter.CopyData());
+		return true;
+	}
+
+	private async ValueTask SpawnPlayerCore(SpawnObject spawnObject)
+	{
+		GameWorld spawningWorld = Singleton<GameWorld>.Instance;
+		IFikaGame spawningGame = LocalGameInstance;
+		if (spawnObject.Profile == null)
+		{
+			_logger.LogError("SpawnPlayer: Profile was null!");
+			_queuedPlayers.Remove(spawnObject.NetId);
+			return;
+		}
+		foreach (Player item in Singleton<GameWorld>.Instance.AllPlayersEverExisted)
+		{
+			if (((IPlayer)item).ProfileId == spawnObject.Profile.ProfileId)
+			{
+				RegisterExistingPlayer(spawnObject, item);
+				return;
+			}
+		}
+		Il2CppSystem.Collections.Generic.List<ResourceKey> allPrefabPaths = new Il2CppSystem.Collections.Generic.List<ResourceKey>();
+		foreach (ResourceKey allPrefabPath in spawnObject.Profile.GetAllPrefabPaths(!spawnObject.IsAI))
+		{
+			allPrefabPaths.Add(allPrefabPath);
+		}
+		bool isEnabled;
+		if (allPrefabPaths.Count == 0)
+		{
+			ManualLogSource logger = _logger;
+			BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(37, 1, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("SpawnPlayer::");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(spawnObject.Profile.Info.Nickname);
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("::PrefabPaths are empty!");
+			}
+			logger.LogError(bepInExErrorLogInterpolatedStringHandler);
+			return;
+		}
+		await JobScheduler.Yield().AsManaged();
+		IFikaGame instance = FikaSingleton<IFikaGame>.Instance;
+		bool flag = instance != null && instance.GameController?.RaidStarted == true;
+		ObjectsFactory.AssemblyType assemblyType = (flag ? ObjectsFactory.AssemblyType.Online : ObjectsFactory.AssemblyType.Local);
+		YieldDelegate yield = (flag ? JobYieldPriority.General : FikaPlugin.Instance.Settings.LoadPriority.Value.ToLoadPriorty());
+		ManualLogSource logger2 = _logger;
+		BepInExInfoLogInterpolatedStringHandler bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(60, 3, out isEnabled);
+		if (isEnabled)
+		{
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral("SpawnPlayerCore:: loading ");
+			bepInExInfoLogInterpolatedStringHandler.AppendFormatted(allPrefabPaths.Count);
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral(" prefabs for netId=");
+			bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral(" ");
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral("(raidStarted=");
+			bepInExInfoLogInterpolatedStringHandler.AppendFormatted(flag);
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral(")");
+		}
+		logger2.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+		try
+		{
+			Task loadTask = Singleton<ObjectsFactory>.Instance.LoadBundlesAndCreatePools(ObjectsFactory.PoolsCategory.Raid, assemblyType, allPrefabPaths, yield, null, new CancellationToken()).AsManaged();
+			if (await Task.WhenAny(loadTask, Task.Delay(120000)) == loadTask)
+			{
+				await loadTask;
+			}
+			else
+			{
+				ManualLogSource logger3 = _logger;
+				BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(108, 2, out isEnabled);
+				if (isEnabled)
+				{
+					bepInExWarningLogInterpolatedStringHandler.AppendLiteral("SpawnPlayerCore:: the prefab load for netId=");
+					bepInExWarningLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+					bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" did not ");
+					bepInExWarningLogInterpolatedStringHandler.AppendLiteral("finish within ");
+					bepInExWarningLogInterpolatedStringHandler.AppendFormatted(120000);
+					bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" ms, continuing with the resident prefabs");
+				}
+				logger3.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+			}
+			ManualLogSource logger4 = _logger;
+			bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(42, 1, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExInfoLogInterpolatedStringHandler.AppendLiteral("SpawnPlayerCore:: prefabs ready for netId=");
+				bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+			}
+			logger4.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+		}
+		catch (OperationCanceledException)
+		{
+			ManualLogSource logger5 = _logger;
+			BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(29, 1, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("SpawnPlayer::");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(spawnObject.Profile.Info.Nickname);
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("::Load Cancelled");
+			}
+			logger5.LogError(bepInExErrorLogInterpolatedStringHandler);
+			return;
+		}
+		catch (Exception t)
+		{
+			ManualLogSource logger6 = _logger;
+			BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(28, 2, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("SpawnPlayer::");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(spawnObject.Profile.Info.Nickname);
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("::Load Failed: ");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(t);
+			}
+			logger6.LogError(bepInExErrorLogInterpolatedStringHandler);
+			return;
+		}
+		await JobScheduler.Yield().AsManaged();
+		if (spawningWorld == null || Singleton<GameWorld>.Instance?.Pointer != spawningWorld.Pointer || LocalGameInstance != spawningGame)
+		{
+			return;
+		}
+		ManualLogSource logger7 = _logger;
+		bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(57, 1, out isEnabled);
+		if (isEnabled)
+		{
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral("SpawnPlayerCore:: creating the observed player for netId=");
+			bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+		}
+		logger7.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+		ObservedPlayer observedPlayer = await SpawnObservedPlayer(spawnObject);
+		ManualLogSource logger8 = _logger;
+		bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(48, 2, out isEnabled);
+		if (isEnabled)
+		{
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral("SpawnPlayerCore:: observed player for netId=");
+			bepInExInfoLogInterpolatedStringHandler.AppendFormatted(spawnObject.NetId);
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral(" is ");
+			bepInExInfoLogInterpolatedStringHandler.AppendFormatted((observedPlayer == null) ? "null" : "ready");
+		}
+		logger8.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+		if (observedPlayer == null)
+		{
+			return;
+		}
+		RevivalState state = spawnObject.RevivalClock.Capture();
+		if (state.Downed)
+		{
+			observedPlayer.ToggleDowned(downed: true);
+			if (state.RevivePauseRemaining > 0f)
+			{
+				observedPlayer.ToggleRevive(reviving: true, state.ReviverNickname);
+			}
+		}
+		else if (!state.IsAlive)
+		{
+			observedPlayer.OnDead(EDamageType.Undefined);
+			observedPlayer.NetworkHealthController.IsAlive = false;
+		}
+		observedPlayer.RevivalClock.Restore(state);
+		for (int i = 0; i < spawnObject.PendingPackets.Count; i++)
+		{
+			CommonPlayerPacket commonPlayerPacket = new CommonPlayerPacket();
+			try
+			{
+				commonPlayerPacket.Deserialize(new NetDataReader(spawnObject.PendingPackets[i]));
+				commonPlayerPacket.Execute(observedPlayer);
+			}
+			finally
+			{
+				commonPlayerPacket.Clear();
+			}
+		}
+		spawnObject.PendingPackets.Clear();
+		if (FikaBackendUtils.IsServer)
+		{
+			if (LocalGameInstance != null)
+			{
+				BotsController botsController = (FikaSingleton<IFikaGame>.Instance.GameController as HostGameController)?.BotsController;
+				if (botsController != null)
+				{
+					this.StartCoroutine(AddClientToBotEnemies(botsController, observedPlayer), "SpawnPlayerCore");
+				}
+				else
+				{
+					_logger.LogError("botController was null when trying to add player to enemies!");
+				}
+			}
+			else
+			{
+				_logger.LogError("LocalGameInstance was null when trying to add player to enemies!");
+			}
+		}
+		_queuedPlayers.Remove(spawnObject.NetId);
+	}
+
+	public void QueueProfile(Profile profile, byte[] healthByteArray, Vector3 position, int netId, bool isAlive, bool isAI, MongoID firstId, ushort firstOperationId, bool isZombie, MongoID? itemId, EHandsControllerType controllerType = EHandsControllerType.None, RevivalState? revivalState = null, bool isStationary = false)
+	{
+		GameWorld instance = Singleton<GameWorld>.Instance;
+		bool isEnabled;
+		if (instance != null)
+		{
+			foreach (Player item in instance.AllPlayersEverExisted)
+			{
+				if (((IPlayer)item).ProfileId == profile.ProfileId)
+				{
+					ManualLogSource logger = _logger;
+					BepInExInfoLogInterpolatedStringHandler bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(72, 2, out isEnabled);
+					if (isEnabled)
+					{
+						bepInExInfoLogInterpolatedStringHandler.AppendLiteral("QueueProfile::Skipped ");
+						bepInExInfoLogInterpolatedStringHandler.AppendFormatted(profile.ProfileId);
+						bepInExInfoLogInterpolatedStringHandler.AppendLiteral(" (netId ");
+						bepInExInfoLogInterpolatedStringHandler.AppendFormatted(netId);
+						bepInExInfoLogInterpolatedStringHandler.AppendLiteral("), the profile already exists in the world");
+					}
+					logger.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+					return;
+				}
+			}
+		}
+		else
+		{
+			_profilesQueuedBeforeWorld++;
+		}
+		if (_queuedPlayers.Contains(netId) && !Players.ContainsKey(netId))
+		{
+			if (_pendingPlayerStates.ContainsKey(netId))
+			{
+				ManualLogSource logger2 = _logger;
+				BepInExInfoLogInterpolatedStringHandler bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(55, 2, out isEnabled);
+				if (isEnabled)
+				{
+					bepInExInfoLogInterpolatedStringHandler.AppendLiteral("QueueProfile::Skipped netId ");
+					bepInExInfoLogInterpolatedStringHandler.AppendFormatted(netId);
+					bepInExInfoLogInterpolatedStringHandler.AppendLiteral(" for ");
+					bepInExInfoLogInterpolatedStringHandler.AppendFormatted(profile.ProfileId);
+					bepInExInfoLogInterpolatedStringHandler.AppendLiteral(", it is already queued");
+				}
+				logger2.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+				return;
+			}
+			_queuedPlayers.Remove(netId);
+			LoadSync.Warn("CoopHandler.QueueProfile", "netId " + netId + " was marked as queued without a pending spawn (" + profile.ProfileId + "): the stale mark is cleared and the profile is queued again");
+		}
+		if (_spawnQueue.Count >= 256)
+		{
+			_queuedPlayers.Remove(netId);
+			LoadSync.Warn("CoopHandler.QueueProfile", "the spawn queue is full (" + 256 + "): netId=" + netId + ", profile=" + profile.ProfileId + " is dropped and un-queued so the host's character list can re-request it");
+			return;
+		}
+		if (!_queuedPlayers.Contains(netId))
+		{
+			_queuedPlayers.Add(netId);
+		}
+		SpawnObject spawnObject = new SpawnObject(profile, position, isAlive, isAI, netId, firstId, firstOperationId, isZombie);
+		spawnObject.QueuedBeforeWorld = instance == null;
+		spawnObject.QueuedAt = Time.realtimeSinceStartup;
+		spawnObject.RevivalClock.Restore(revivalState ?? new RevivalState
+		{
+			IsAlive = isAlive,
+			BleedoutRemaining = -1f
+		});
+		spawnObject.IsStationary = isStationary;
+		_pendingPlayerStates[netId] = spawnObject;
+		if (controllerType != EHandsControllerType.None)
+		{
+			spawnObject.ControllerType = controllerType;
+			if ((object)itemId != null)
+			{
+				spawnObject.ItemId = itemId;
+			}
+		}
+		if (healthByteArray != null)
+		{
+			spawnObject.HealthBytes = healthByteArray;
+		}
+		_spawnQueue.Enqueue(spawnObject);
+	}
+
+	private async ValueTask<ObservedPlayer> SpawnObservedPlayer(SpawnObject spawnObject)
+	{
+		bool isAi = spawnObject.IsAI;
+		Profile profile = spawnObject.Profile;
+		Vector3 position = spawnObject.Position;
+		int netId = spawnObject.NetId;
+		MongoID currentId = spawnObject.CurrentId;
+		ushort firstOperationId = spawnObject.FirstOperationId;
+		byte[] healthBytes = spawnObject.HealthBytes;
+		bool isZombie = spawnObject.IsZombie;
+		if (!isAi && (spawnObject.HealthBytes == null || spawnObject.HealthBytes.Length == 0))
+		{
+			healthBytes = profile.Health.SerializeHealthInfo();
+		}
+		GameWorld instance = Singleton<GameWorld>.Instance;
+		if (isAi)
+		{
+			position = new Vector3(0f, -5000f, 0f);
+		}
+		profile.SetSpawnedInSession((profile.Info.Side == EPlayerSide.Savage || FikaPlugin.Instance.Settings.PMCFoundInRaid) & isAi);
+		if (profile.Info.Side != EPlayerSide.Savage)
+		{
+			Item containedItem = profile.Inventory.Equipment.GetSlot(EquipmentSlot.Backpack).ContainedItem;
+			if (containedItem != null)
+			{
+				foreach (Item allItem in containedItem.GetAllItems())
+				{
+					if (allItem != containedItem)
+					{
+						allItem.SpawnedInSession = true;
+					}
+				}
+			}
+			Item containedItem2 = profile.Inventory.Equipment.GetSlot(EquipmentSlot.ArmBand).ContainedItem;
+			if (containedItem2 != null)
+			{
+				containedItem2.SpawnedInSession = false;
+			}
+			Item containedItem3 = profile.Inventory.Equipment.GetSlot(EquipmentSlot.Scabbard).ContainedItem;
+			if (containedItem3 != null)
+			{
+				containedItem3.SpawnedInSession = false;
+			}
+		}
+		ObservedPlayer observedPlayer = await ObservedPlayer.CreateObservedPlayer(instance, netId, position, Quaternion.identity, "Player", isAi ? "Bot_" : ("Player_" + profile.Nickname + "_"), EPointOfView.ThirdPerson, profile, healthBytes, isAi, EUpdateQueue.Update, Player.EUpdateMode.Manual, Player.EUpdateMode.Auto, AppEnvironment.Config.CharacterController.ObservedPlayerMode, FikaGlobals.GetOtherPlayerSensitivity, FikaGlobals.GetOtherPlayerSensitivity, ObservedViewFilter.Default, currentId, firstOperationId, isZombie);
+		if (observedPlayer == null)
+		{
+			return null;
+		}
+		FikaSingleton<IFikaNetworkManager>.Instance.ObservedPlayers.Add(observedPlayer);
+		bool isEnabled;
+		if (!Players.ContainsKey(netId))
+		{
+			Players.Add(netId, observedPlayer);
+		}
+		else
+		{
+			ManualLogSource logger = _logger;
+			BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(59, 1, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("Trying to add ");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(observedPlayer.Profile.Nickname);
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral(" to list of players but it was already there!");
+			}
+			logger.LogError(bepInExErrorLogInterpolatedStringHandler);
+		}
+		if (!isAi)
+		{
+			HumanPlayers.Add(observedPlayer);
+		}
+		foreach (FikaPlayer value in Players.Values)
+		{
+			if (!(value.TryCast<ObservedPlayer>() == null))
+			{
+				Collider collider = observedPlayer.GetCharacterControllerCommon().GetCollider();
+				Collider collider2 = value.GetCharacterControllerCommon().GetCollider();
+				if (collider != null && collider2 != null)
+				{
+					PhysicsExtensions.IgnoreCollision(collider, collider2);
+				}
+			}
+		}
+		observedPlayer.InitObservedPlayer();
+		EHandsControllerType controllerType = spawnObject.ControllerType;
+		MongoID itemId = spawnObject.ItemId;
+		bool isStationary = spawnObject.IsStationary;
+		if (controllerType != EHandsControllerType.None)
+		{
+			if (controllerType != EHandsControllerType.Empty && ((object)itemId == null || itemId.Equals(new MongoID())))
+			{
+				ManualLogSource logger2 = _logger;
+				BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(88, 1, out isEnabled);
+				if (isEnabled)
+				{
+					bepInExErrorLogInterpolatedStringHandler.AppendLiteral("CreateLocalPlayer: ControllerType was not Empty but itemId was default! ControllerType: ");
+					bepInExErrorLogInterpolatedStringHandler.AppendFormatted(controllerType);
+				}
+				logger2.LogError(bepInExErrorLogInterpolatedStringHandler);
+			}
+			else
+			{
+				observedPlayer.SpawnHandsController(controllerType, itemId, isStationary);
+			}
+		}
+		return observedPlayer;
+	}
+
+	private IEnumerator AddClientToBotEnemies(BotsController botController, LocalPlayer playerToAdd)
+	{
+		IFikaGame coopGame = LocalGameInstance;
+		ManualLogSource logger = _logger;
+		BepInExInfoLogInterpolatedStringHandler bepInExInfoLogInterpolatedStringHandler = new BepInExInfoLogInterpolatedStringHandler(23, 1, out var isEnabled);
+		if (isEnabled)
+		{
+			bepInExInfoLogInterpolatedStringHandler.AppendLiteral("AddClientToBotEnemies: ");
+			bepInExInfoLogInterpolatedStringHandler.AppendFormatted(playerToAdd.Profile.GetCorrectedNickname());
+		}
+		logger.LogInfo(bepInExInfoLogInterpolatedStringHandler);
+		while (coopGame.GameController.GameInstance.Status != GameStatus.Running && !botController.IsEnable)
+		{
+			yield return null;
+		}
+		while (botController.BotSpawner == null)
+		{
+			yield return null;
+		}
+		botController.AddActivePLayer(playerToAdd);
+		bool flag = false;
+		for (int i = 0; i < botController.BotSpawner.PlayersCount; i++)
+		{
+			if (botController.BotSpawner.GetPlayer(i) == playerToAdd)
+			{
+				flag = true;
+				break;
+			}
+		}
+		if (!flag)
+		{
+			ManualLogSource logger2 = _logger;
+			BepInExErrorLogInterpolatedStringHandler bepInExErrorLogInterpolatedStringHandler = new BepInExErrorLogInterpolatedStringHandler(33, 1, out isEnabled);
+			if (isEnabled)
+			{
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral("Failed to add ");
+				bepInExErrorLogInterpolatedStringHandler.AppendFormatted(playerToAdd.Profile.GetCorrectedNickname());
+				bepInExErrorLogInterpolatedStringHandler.AppendLiteral(" to the enemy list.");
+			}
+			logger2.LogError(bepInExErrorLogInterpolatedStringHandler);
+		}
+	}
+
+	public void CheckIds(System.Collections.Generic.List<int> playerIds, System.Collections.Generic.List<int> missingIds)
+	{
+		foreach (int playerId in playerIds)
+		{
+			if (!_queuedPlayers.Contains(playerId) && !Players.ContainsKey(playerId))
+			{
+				missingIds.Add(playerId);
+			}
+		}
+	}
 }
-
