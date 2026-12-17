@@ -40,31 +40,7 @@ internal sealed class RallyZonePlayerCountPatch : ModulePatch
             return;
         }
 
-        var native = __result;
         __result = FikaRallyGate.ExpectedParticipants();
-        FikaRallyGate.CountLine(__instance, native, __result);
-    }
-}
-
-/// <summary>
-/// 该区域的逐次变化检查（原生 <c>CheckAllPlayersInZone(Int32)</c>）：参数正是
-/// 门用来比较的那个数字，而区域仍持有它当前看到的玩家——两者合起来就是
-/// 唯一说明门是否打开、以及还有谁缺席的那一行。
-/// </summary>
-internal sealed class RallyZoneCheckPatch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod() =>
-        AccessTools.Method(typeof(TriggerRallyZone), "CheckAllPlayersInZone");
-
-    [PatchPostfix]
-    public static void Postfix(TriggerRallyZone __instance, int __0)
-    {
-        if (FikaRaidGate.Skip("TriggerRallyZone.CheckAllPlayersInZone postfix"))
-        {
-            return;
-        }
-
-        FikaRallyGate.ZoneLine(__instance, "check");
     }
 }
 
@@ -127,43 +103,4 @@ internal sealed class RallyZoneEventCountPatch : ModulePatch
 
         totalAlive = FikaRallyGate.CorrectTotalAlive(zoneId, playersInZone, totalAlive);
     }
-}
-
-/// <summary>
-/// 从主机到达的一次跳过投票。在每个对等端上写入，因此仅有客户端的日志能显示该投票
-/// 是否到达过本机、以及它计入了多少观看者——正是这两个事实决定了
-/// 某个对等端是否本应投票。
-/// </summary>
-internal sealed class CutsceneSkipIntentionReceivePatch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod() =>
-        AccessTools.Method(typeof(CutscenesClientController), "OnSkipIntentionEvent");
-
-    [PatchPostfix]
-    public static void Postfix(CutsceneSkipIntentionEventFromServer __0) => FikaRallyGate.SkipReceived(__0);
-}
-
-/// <summary>
-/// 本机完成了跳过长按（原生 <c>SendSkipIntention(Boolean)</c>）：该行给出
-/// 进程，以及该意图是 "跳过" 还是其撤回。
-/// </summary>
-internal sealed class CutsceneSkipSendPatch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod() =>
-        AccessTools.Method(typeof(CutscenesClientController), "SendSkipIntention");
-
-    [PatchPrefix]
-    public static void Prefix(CutscenesClientController __instance, bool __0) => FikaRallyGate.SkipSent(__instance, __0);
-}
-
-/// <summary>
-/// 主机以跳过方式结束了一段过场，且本机应用了它（原生 <c>OnSkipEvent</c>）。
-/// </summary>
-internal sealed class CutsceneSkipApplyPatch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod() =>
-        AccessTools.Method(typeof(CutscenesClientController), "OnSkipEvent");
-
-    [PatchPostfix]
-    public static void Postfix(CutsceneSkipEventFromServer __0) => FikaRallyGate.SkipApplied(__0);
 }

@@ -199,11 +199,21 @@ public static class FikaSerializationExtensions
 
 	public static void PutProfile(this NetDataWriter writer, Profile profile)
 	{
+		CreateRawProfilePayload(profile).WriteTo(writer);
+	}
+
+	public static RawProfilePayload CreateRawProfilePayload(Profile profile)
+	{
 		NetDataWriter netDataWriter = new NetDataWriter(autoResize: true, 1024);
 		ProfileDescriptor profileDescriptor = new ProfileDescriptor(profile, FikaGlobals.SearchControllerSerializer);
 		FikaGlobals.EnsureProfileNames(profileDescriptor);
 		netDataWriter.PutEFTProfileDescriptor(profileDescriptor);
-		writer.CompressAndPutByteArray(netDataWriter.CopyData());
+		byte[] bytes = netDataWriter.CopyData();
+		return new RawProfilePayload
+		{
+			OriginalLength = bytes.Length,
+			Compressed = bytes.Length == 0 ? System.Array.Empty<byte>() : NetworkUtils.CompressBytes(bytes).ToArray()
+		};
 	}
 
 	public static Profile GetProfile(this NetDataReader reader)

@@ -26,9 +26,16 @@ internal static class FikaProtocol
     // v23 移除了断开重连功能（analysis/remove-reconnect）：重连
     // 连接键已删除，敲门握手也不再携带其重连标志，因此
     // 仍为 v22 布局的对端必须在读取更短的握手之前被拒绝。
-    internal const int Revision = 23;
-    internal const string JoinKey = "fika.spt50.il2cpp.v23.join";
-    internal const string ScavJoinKey = "fika.spt50.il2cpp.v23.scavjoin";
+    // v24 加入 BotEventPacket，客机用它把自己本机抬升的轮机房 botEvent
+    // （Black Division 的 hides*）报给主机，由主机重放；该包是新的包型，
+    // 旧对端不认识它的类型名哈希，因此必须在握手时被拒绝。
+    // v25 给 CharacterSyncPacket/CharacterSyncAckPacket 加入名册指纹与确认所需的字段；
+    // 旧 v24 对端读错布局，必须握手时拒绝。
+    // v26 加入 InventoryRecoveryRequestPacket/InventoryRecoveryPacket（主机权威物品快照恢复），
+    // 并把库存操作、回执和恢复包放到独立的高优先级控制通道；旧 v25 对端必须被拒绝。
+    internal const int Revision = 26;
+    internal const string JoinKey = "fika.spt50.il2cpp.v26.join";
+    internal const string ScavJoinKey = "fika.spt50.il2cpp.v26.scavjoin";
 
     internal static string ConnectionKey(bool scavLateJoin = false) =>
         scavLateJoin ? ScavJoinKey : JoinKey;

@@ -57,7 +57,13 @@ public sealed class SendCharacterPacket : IPoolSubPacket, IDisposable
 			{
 				FikaSingleton<FikaServer>.Instance.CacheRawCharacterPayload(NetId, PlayerInfoPacket.RawProfile);
 			}
+			coopHandler.RecordCharacterSyncIdentity(NetId, PlayerInfoPacket.Profile, PlayerInfoPacket.ControllerId,
+				PlayerInfoPacket.FirstOperationId);
 			coopHandler.QueueProfile(PlayerInfoPacket.Profile, PlayerInfoPacket.HealthByteArray, Position, NetId, IsAlive, IsAI, PlayerInfoPacket.ControllerId, PlayerInfoPacket.FirstOperationId, PlayerInfoPacket.IsZombie, PlayerInfoPacket.ItemId, PlayerInfoPacket.ControllerType, RevivalState, PlayerInfoPacket.IsStationary);
+			if (FikaBackendUtils.IsClient && FikaSingleton<FikaClient>.Instantiated)
+			{
+				FikaSingleton<FikaClient>.Instance.MaybeConfirmCharacterRoster("character " + NetId);
+			}
 		}
 	}
 

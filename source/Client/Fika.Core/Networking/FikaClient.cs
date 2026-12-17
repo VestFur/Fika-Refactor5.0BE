@@ -71,9 +71,24 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		internal string Origin;
 	}
 
+	private sealed class MissingCharacterRequestState
+	{
+		internal int Attempts;
+
+		internal float NextAt;
+
+		internal bool CapLogged;
+	}
+
 	private long _lastCharacterReannounce;
 
 	private const long CharacterReannounceIntervalMs = 3000L;
+
+	private const int MaxMissingCharacterRequestsPerId = 8;
+
+	private const float MissingCharacterRetryBaseSeconds = 1f;
+
+	private const float MissingCharacterRetryMaxSeconds = 15f;
 
 	private bool _lastHostReceivedLocation;
 
@@ -137,6 +152,20 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 
 	private System.Collections.Generic.List<int> _missingIds;
 
+	private readonly System.Collections.Generic.Dictionary<int, MissingCharacterRequestState> _missingCharacterRequests = new System.Collections.Generic.Dictionary<int, MissingCharacterRequestState>();
+
+	private readonly System.Collections.Generic.HashSet<int> _lastCharacterTableIds = new System.Collections.Generic.HashSet<int>();
+
+	private ushort _lastCharacterTableVersion;
+
+	private ulong _lastCharacterTableFingerprint;
+
+	private bool _lastCharacterTableRequiresConfirmation;
+
+	private ushort _acknowledgedCharacterTableVersion;
+
+	private ushort _fullCharacterRequestVersion;
+
 	private GenericPacket _genericPacket;
 
 	private System.DateTime _startTime;
@@ -189,6 +218,10 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 
 	private readonly System.Collections.Generic.Dictionary<(int NetId, string ItemId), float> _pendingEventItems = new System.Collections.Generic.Dictionary<(int, string), float>();
 
+	private int _pendingEventItemsDropped;
+
+	private float _pendingEventItemsDropReportedAt;
+
 	private int _mapStateGeneration;
 
 	private int _transitQueueReceivedThisWindow;
@@ -200,6 +233,10 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 	private PasscodeInitPacket? _pendingPasscodes;
 
 	private readonly System.Collections.Generic.Queue<PasscodeResultPacket> _pendingPasscodeResults = new System.Collections.Generic.Queue<PasscodeResultPacket>();
+
+	private int _pendingPasscodeResultsDropped;
+
+	private float _pendingPasscodeResultsDropReportedAt;
 
 	private readonly System.Collections.Generic.Queue<(object Packet, float Received)> _pendingCutscenes = new System.Collections.Generic.Queue<(object, float)>();
 
@@ -569,7 +606,11 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		{
 			return;
 		}
+		_lastCharacterTableVersion = packet.Version;
+		_lastCharacterTableFingerprint = packet.Fingerprint;
+		_lastCharacterTableRequiresConfirmation = packet.RequiresConfirmation;
 		_coopHandler.CheckIds(packet.PlayerIds, _missingIds);
+		ReconcileMissingCharacterRequests(packet);
 		if (NetId != 0 && !packet.PlayerIds.Contains(NetId) && System.Environment.TickCount64 - _lastCharacterReannounce >= 3000)
 		{
 			_lastCharacterReannounce = System.Environment.TickCount64;
@@ -578,21 +619,112 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		}
 		if (_missingIds.Count > 0)
 		{
-			RequestPacket packet2 = new RequestPacket
-			{
-				Type = ERequestSubPacketType.CharacterSync,
-				RequestSubPacket = new RequestSubPackets.RequestCharactersPacket(_missingIds)
-			};
-			SendData(ref packet2, DeliveryMethod.ReliableOrdered);
+			RequestMissingCharacters(_missingIds, "host character table v" + packet.Version + " lists " + _missingIds.Count + " character(s) that are not queued or registered locally");
 		}
+		MaybeConfirmCharacterRoster("character table v" + packet.Version);
+	}
+
+	/// <summary>
+	/// 客机对角色名册做小确认：本地已收到所有名册成员后，按 netId 与关键字段计算指纹；
+	/// 与主机下发的期望值一致才回小确认包，不一致则向主机请求整份角色表重发。
+	/// </summary>
+	internal void MaybeConfirmCharacterRoster(string reason)
+	{
+		if (_coopHandler == null || _lastCharacterTableIds.Count == 0 ||
+			!_lastCharacterTableRequiresConfirmation || _lastCharacterTableFingerprint == 0)
+		{
+			return;
+		}
+
+		ulong localFingerprint = CharacterSyncFingerprint.ComputeFromCoopHandler(_coopHandler,
+			_lastCharacterTableIds, out int missing);
+		if (missing > 0)
+		{
+			return;
+		}
+
+		if (localFingerprint == _lastCharacterTableFingerprint)
+		{
+			if (_acknowledgedCharacterTableVersion == _lastCharacterTableVersion)
+			{
+				return;
+			}
+			try
+			{
+				NoteCharacterSyncAck(_lastCharacterTableVersion);
+				SendGenericPacket(EGenericSubPacketType.CharacterSyncAck,
+					CharacterSyncAckPacket.FromValue(_lastCharacterTableVersion, localFingerprint), broadcast: true);
+				_acknowledgedCharacterTableVersion = _lastCharacterTableVersion;
+				FikaGlobals.LogInfo($"[CharSync] confirmed character roster v{_lastCharacterTableVersion} fingerprint={localFingerprint:X16} ({reason})",
+					"MaybeConfirmCharacterRoster");
+			}
+			catch (System.Exception ex)
+			{
+				FikaGlobals.LogWarning($"[CharSync] could not confirm character roster v{_lastCharacterTableVersion}: {ex.GetType().Name}: {ex.Message}",
+					"MaybeConfirmCharacterRoster");
+			}
+			return;
+		}
+
+		if (_fullCharacterRequestVersion == _lastCharacterTableVersion)
+		{
+			return;
+		}
+		_fullCharacterRequestVersion = _lastCharacterTableVersion;
+		System.Collections.Generic.List<int> ids = new(_lastCharacterTableIds);
+		ids.Sort();
+		RequestPacket request = new RequestPacket
+		{
+			Type = ERequestSubPacketType.CharacterSync,
+			RequestSubPacket = new RequestSubPackets.RequestCharactersPacket(ids)
+		};
 		try
 		{
-			NoteCharacterSyncAck(packet.Version);
-			SendGenericPacket(EGenericSubPacketType.CharacterSyncAck, CharacterSyncAckPacket.FromValue(packet.Version), broadcast: true);
+			SendData(ref request, DeliveryMethod.ReliableOrdered);
+			FikaGlobals.LogWarning($"[CharSync] roster fingerprint mismatch v{_lastCharacterTableVersion}: local={localFingerprint:X16} expected={_lastCharacterTableFingerprint:X16}; requested all {ids.Count} character(s) again ({reason})",
+				"MaybeConfirmCharacterRoster");
 		}
 		catch (System.Exception ex)
 		{
-			FikaGlobals.LogWarning($"[CharSync] could not acknowledge sync version {packet.Version}: {ex.GetType().Name}: {ex.Message}", "OnCharacterSyncPacketReceived");
+			FikaGlobals.LogWarning($"[CharSync] could not request a full character roster: {ex.GetType().Name}: {ex.Message}",
+				"MaybeConfirmCharacterRoster");
+		}
+	}
+
+	private void ReconcileMissingCharacterRequests(CharacterSyncPacket packet)
+	{
+		if (_missingCharacterRequests.Count > 0)
+		{
+			System.Collections.Generic.List<int> resetIds = null;
+			foreach (int trackedId in _missingCharacterRequests.Keys)
+			{
+				if (!packet.PlayerIds.Contains(trackedId))
+				{
+					continue;
+				}
+				bool wasInLastTable = _lastCharacterTableIds.Contains(trackedId);
+				bool stillMissing = _missingIds.Contains(trackedId);
+				if (!wasInLastTable || !stillMissing)
+				{
+					if (resetIds == null)
+					{
+						resetIds = new System.Collections.Generic.List<int>();
+					}
+					resetIds.Add(trackedId);
+				}
+			}
+			if (resetIds != null)
+			{
+				foreach (int resetId in resetIds)
+				{
+					_missingCharacterRequests.Remove(resetId);
+				}
+			}
+		}
+		_lastCharacterTableIds.Clear();
+		foreach (int playerId in packet.PlayerIds)
+		{
+			_lastCharacterTableIds.Add(playerId);
 		}
 	}
 
@@ -620,13 +752,67 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		}
 		try
 		{
+			float now = Time.realtimeSinceStartup;
+			System.Collections.Generic.List<int> dueIds = new System.Collections.Generic.List<int>(missingIds.Count);
+			System.Collections.Generic.List<int> cappedIds = null;
+			for (int i = 0; i < missingIds.Count; i++)
+			{
+				int missingId = missingIds[i];
+				if (!_missingCharacterRequests.TryGetValue(missingId, out MissingCharacterRequestState state))
+				{
+					state = new MissingCharacterRequestState();
+					_missingCharacterRequests[missingId] = state;
+				}
+				if (state.Attempts >= MaxMissingCharacterRequestsPerId)
+				{
+					if (!state.CapLogged)
+					{
+						state.CapLogged = true;
+						if (cappedIds == null)
+						{
+							cappedIds = new System.Collections.Generic.List<int>();
+						}
+						cappedIds.Add(missingId);
+					}
+					continue;
+				}
+				if (now < state.NextAt)
+				{
+					continue;
+				}
+				dueIds.Add(missingId);
+			}
+			if (cappedIds != null)
+			{
+				FikaGlobals.LogWarning($"[CharSync] stopped automatic character requests for {cappedIds.Count} character(s) (netId {string.Join(",", cappedIds)}) after {MaxMissingCharacterRequestsPerId} attempts each; they stay missing until the host's character table changes or the character is delivered ({reason})", "RequestMissingCharacters");
+			}
+			if (dueIds.Count == 0)
+			{
+				return false;
+			}
 			RequestPacket packet = new RequestPacket
 			{
 				Type = ERequestSubPacketType.CharacterSync,
-				RequestSubPacket = new RequestSubPackets.RequestCharactersPacket(missingIds)
+				RequestSubPacket = new RequestSubPackets.RequestCharactersPacket(dueIds)
 			};
 			SendData(ref packet, DeliveryMethod.ReliableOrdered);
-			FikaGlobals.LogWarning($"[CharSync] asked the host for {missingIds.Count} missing character(s) (netId {string.Join(",", missingIds)}) - {reason}", "RequestMissingCharacters");
+			int minAttempt = int.MaxValue;
+			int maxAttempt = 0;
+			foreach (int dueId in dueIds)
+			{
+				MissingCharacterRequestState state = _missingCharacterRequests[dueId];
+				state.Attempts++;
+				float backoff = MissingCharacterRetryBaseSeconds * (float)System.Math.Pow(2.0, state.Attempts - 1);
+				if (backoff > MissingCharacterRetryMaxSeconds)
+				{
+					backoff = MissingCharacterRetryMaxSeconds;
+				}
+				state.NextAt = now + backoff;
+				minAttempt = System.Math.Min(minAttempt, state.Attempts);
+				maxAttempt = System.Math.Max(maxAttempt, state.Attempts);
+			}
+			string attemptRange = (minAttempt == maxAttempt) ? minAttempt.ToString() : (minAttempt + "-" + maxAttempt);
+			FikaGlobals.LogWarning($"[CharSync] asked the host for {dueIds.Count} missing character(s) (netId {string.Join(",", dueIds)}) - {reason} (attempt {attemptRange}/{MaxMissingCharacterRequestsPerId})", "RequestMissingCharacters");
 			return true;
 		}
 		catch (System.Exception ex)
@@ -907,6 +1093,15 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		}
 	}
 
+	private void OnInventoryRecoveryPacketReceived(InventoryRecoveryPacket packet)
+	{
+		CoopHandler coopHandler = _coopHandler;
+		if ((object)coopHandler != null && coopHandler.Players.TryGetValue(packet.NetId, out var value) && value.IsYourPlayer)
+		{
+			(value.InventoryController?.TryCast<ClientInventoryController>())?.ReceiveAuthoritativeInventoryRecovery(packet.RequestId, packet.Descriptor);
+		}
+	}
+
 	private void OnBufferZonePacketReceived(BufferZonePacket packet)
 	{
 		switch (packet.Status)
@@ -1122,7 +1317,11 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 	{
 		if (_coopHandler.Players.TryGetValue(packet.NetId, out var value) && value.IsYourPlayer)
 		{
-			value.HandleCallbackFromServer(packet);
+			if (!value.HandleCallbackFromServer(packet))
+			{
+				FikaGlobals.LogError($"Could not find CallbackId: {packet.CallbackId}!", "HandleCallbackFromServer");
+				(value.InventoryController?.TryCast<ClientInventoryController>())?.RequestInventoryRecoveryFromUnknownCallback(packet.CallbackId);
+			}
 		}
 	}
 
@@ -1279,6 +1478,13 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		HostResponseCount = 0;
 		CharacterAcknowledged = false;
 		LastCharacterSyncVersion = 0;
+		_missingCharacterRequests.Clear();
+		_lastCharacterTableIds.Clear();
+		_lastCharacterTableVersion = 0;
+		_lastCharacterTableFingerprint = 0;
+		_lastCharacterTableRequiresConfirmation = false;
+		_acknowledgedCharacterTableVersion = 0;
+		_fullCharacterRequestVersion = 0;
 		return result;
 	}
 
@@ -1412,6 +1618,13 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		_logger = BepInEx.Logging.Logger.CreateLogSource("Fika.Client");
 		_inventoryOperations = new System.Collections.Generic.Queue<EFT.InventoryLogic.Operations.AbstractOperation>(8);
 		_missingIds = new System.Collections.Generic.List<int>();
+		_missingCharacterRequests.Clear();
+		_lastCharacterTableIds.Clear();
+		_lastCharacterTableVersion = 0;
+		_lastCharacterTableFingerprint = 0;
+		_lastCharacterTableRequiresConfirmation = false;
+		_acknowledgedCharacterTableVersion = 0;
+		_fullCharacterRequestVersion = 0;
 		_startTime = System.DateTime.Now;
 		_handleInventoryOperationCallback = (System.Action<IResult>)HandleResult;
 		ObservedPlayers = new System.Collections.Generic.List<ObservedPlayer>();
@@ -1491,10 +1704,12 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		RegisterPacket<SentryAccessPacket>(OnSentryAccessPacketReceived);
 		RegisterPacket<ResyncInventoryIdPacket>(OnResyncInventoryIdPacketReceived);
 		RegisterPacket<InventoryResyncPacket>(OnInventoryResyncPacketReceived);
+		RegisterPacket<InventoryRecoveryPacket>(OnInventoryRecoveryPacketReceived);
 		RegisterPacket<NetworkSettingsPacket>(OnNetworkSettingsPacketReceived);
 		RegisterPacket<SyncTransitControllersPacket>(OnSyncTransitControllersPacketReceived);
 		TransitZonePresence.RegisterOnClient(this);
 		FlareExfilActivationPacket.RegisterOnClient(this);
+		FikaBotEventRelay.RegisterOnClient(this);
 		RegisterPacket<TransitEventPacket>(OnTransitEventPacketReceived);
 		RegisterPacket<BotStatePacket>(OnBotStatePacketReceived);
 		RegisterPacket<LoadingProfilePacket>(OnLoadingProfilePacketReceived);
@@ -1545,6 +1760,10 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		//IL_0080: Unknown result type (might be due to invalid IL or missing references)
 		RaidInteractionSync.Tick();
 		_netClient?.PollEvents();
+		if (MyPlayer != null)
+		{
+			(MyPlayer.InventoryController?.TryCast<ClientInventoryController>())?.TickInventoryRecovery();
+		}
 		ReportPollBurst();
 		ApplyPendingRaidInteractions();
 		ApplyPendingMapState();
@@ -1690,7 +1909,7 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		_dataWriter.Put(broadcast);
 		_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 		_packetProcessor.WriteNetSerializable(_dataWriter, ref packet);
-		netPeer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod);
+		netPeer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod, FikaChannels.For(ref packet));
 	}
 
 	public void SendPlayerState(ref PlayerStateData packet)
@@ -1723,7 +1942,8 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 			_dataWriter.Put(broadcast);
 			_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 			_packetProcessor.WriteNetReusable(_dataWriter, ref packet);
-			_netClient.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod);
+			byte channel = packet is GenericPacket genericPacket ? FikaChannels.ForGeneric(genericPacket.Type) : (byte)0;
+			_netClient.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod, channel);
 		}
 		finally
 		{
@@ -1737,7 +1957,7 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		_dataWriter.Put(value: false);
 		_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 		_packetProcessor.WriteNetSerializable(_dataWriter, ref packet);
-		peer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod);
+		peer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod, FikaChannels.For(ref packet));
 	}
 
 	public void SendVOIPData(System.ArraySegment<byte> data, DeliveryMethod deliveryMethod, NetPeer peer = null)
@@ -2387,7 +2607,14 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 		{
 			if (_pendingEventItems.Count >= 256)
 			{
-				throw new System.InvalidOperationException("Too many pending event inventory changes");
+				_pendingEventItemsDropped++;
+				float unscaledTime = Time.unscaledTime;
+				if (unscaledTime - _pendingEventItemsDropReportedAt >= 1f)
+				{
+					_pendingEventItemsDropReportedAt = unscaledTime;
+					_logger.LogWarning("Event item removal dropped: the pending queue is full (256), dropped " + _pendingEventItemsDropped + " so far");
+				}
+				return;
 			}
 			_pendingEventItems.TryAdd((netId, itemId), Time.unscaledTime + 60f);
 		}
@@ -2638,7 +2865,14 @@ public sealed class FikaClient : MonoBehaviour, INetEventListener, IFikaNetworkM
 	{
 		if (_pendingPasscodeResults.Count >= 256)
 		{
-			throw new System.InvalidOperationException("Passcode startup queue exceeded its limit");
+			_pendingPasscodeResultsDropped++;
+			float unscaledTime = Time.unscaledTime;
+			if (unscaledTime - _pendingPasscodeResultsDropReportedAt >= 1f)
+			{
+				_pendingPasscodeResultsDropReportedAt = unscaledTime;
+				_logger.LogWarning("Passcode result dropped: the startup queue is full (256), dropped " + _pendingPasscodeResultsDropped + " so far");
+			}
+			return;
 		}
 		_pendingPasscodeResults.Enqueue(packet);
 	}

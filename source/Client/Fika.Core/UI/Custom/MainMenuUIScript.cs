@@ -4,6 +4,8 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using Comfort.Common;
 using EFT;
 using EFT.InventoryLogic;
@@ -111,6 +113,20 @@ public class MainMenuUIScript : MonoBehaviour
 
     // [refresh] 上一行诊断输出，这样没有变化的轮询就不会重复它。
     private string _lastRefreshReport;
+
+    // [refresh] 在线名单请求现在在 Update 的泵里异步发起，主线程不再
+    // 同步等待 HTTP。一次只允许一个请求在途；结果由 Pump 轮询取回，
+    // 取消令牌与请求编号共同保证已拆除/过期的应答不会写进面板。
+    private Task<FikaPlayerPresence[]> _presenceTask;
+    private CancellationTokenSource _presenceRequestCts;
+    private bool _presenceRequestInFlight;
+    private int _presenceRequestId;
+    private int _presencePendingTick;
+    private string _presencePendingSource;
+    private float _presencePendingNextSeconds;
+    private bool _presencePendingRebuildAlways;
+    private Stopwatch _presencePendingClock;
+    private int _presencePendingFrame;
 
     private int _watchdogStartFrame = -1;
     private int _watchdogMark;
@@ -364,9 +380,50 @@ public class MainMenuUIScript : MonoBehaviour
     /// </summary>
     private void StopCoroutines()
     {
+        // 泵停止（面板隐藏/拆除）时放弃仍在途的在线名单请求，
+        // 它的应答不能再写进已经不可见或已销毁的面板。
+        CancelPresenceRequest();
         _pumpArmed = false;
         _nextRefreshTime = 0f;
         _watchdogStartFrame = -1;
+    }
+
+    /// <summary>
+    /// 丢弃当前在途的在线名单请求。请求编号先递增，因此即便某个
+    /// 结果在取消之后才完成，也会在 <see cref="PollPendingPresenceRequest"/> 里被识别为过期。
+    /// </summary>
+    private void CancelPresenceRequest()
+    {
+        _presenceRequestInFlight = false;
+        _presenceRequestId++;
+        _presencePendingSource = null;
+        _presencePendingClock = null;
+        _presencePendingFrame = 0;
+
+        var task = _presenceTask;
+        _presenceTask = null;
+
+        var cts = _presenceRequestCts;
+        _presenceRequestCts = null;
+        if (cts != null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (Exception)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        if (task != null)
+        {
+            // 被丢弃的传输仍可能失败；观察它，避免未观察异常的噪音。
+            _ = task.ContinueWith(completed => { _ = completed.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        }
     }
 
     /// <summary>
@@ -724,6 +781,7 @@ public class MainMenuUIScript : MonoBehaviour
     /// </summary>
     private void PumpStart()
     {
+        CancelPresenceRequest();
         _pumpArmed = true;
         _pumpAttached = false;
         _pumpStage = 0;
@@ -840,6 +898,13 @@ public class MainMenuUIScript : MonoBehaviour
 
         // 阶段 1：刷新计时器和刷新后的看门狗标记（即旧看门狗
         // 协程）——两者现在都只是普通的帧计数器。
+        PollPendingPresenceRequest();
+        if (!_pumpArmed)
+        {
+            // 取回结果时面板自我保护可能已经把它拆除了。
+            return;
+        }
+
         if (_watchdogStartFrame >= 0 && _watchdogMark < _watchdogMarks.Length)
         {
             var elapsedFrames = Time.frameCount - _watchdogStartFrame;
@@ -855,6 +920,13 @@ public class MainMenuUIScript : MonoBehaviour
         }
 
         if (Time.unscaledTime < _nextRefreshTime)
+        {
+            return;
+        }
+
+        // 单请求在途：上一轮尚未返回时不堆叠新请求，等
+        // PollPendingPresenceRequest 在后续帧取回结果再继续计时。
+        if (_presenceRequestInFlight)
         {
             return;
         }
@@ -1368,6 +1440,12 @@ public class MainMenuUIScript : MonoBehaviour
 
     private void ManualRefresh()
     {
+        // 单请求在途：这次点击不会再排入第二个请求。
+        if (_presenceRequestInFlight)
+        {
+            return;
+        }
+
         if ((DateTime.Now - _lastRefresh).TotalSeconds < 5)
         {
             return;
@@ -1398,6 +1476,8 @@ public class MainMenuUIScript : MonoBehaviour
     /// 一次刷新恰好对应一个请求——<see cref="Pump"/> 每个周期触发一次，
     /// <see cref="ManualRefresh"/> 则是玩家自己的点击——而泵在请求发出前
     /// 就把计时器向前推进，因此较慢的应答无法启动第二个请求。
+    /// 请求本身是异步的：这里只发起，结果由 Pump 在后续帧调用
+    /// <see cref="PollPendingPresenceRequest"/> 取回，因此主线程不再同步等待 HTTP。
     ///
     /// 应答首先被归纳为一个名单标识（<see cref="RosterSignature"/>）。构建
     /// 这些行是刷新中开销较大的一半（2026-10-12 实测：行占用 579-704 ms，
@@ -1417,6 +1497,13 @@ public class MainMenuUIScript : MonoBehaviour
             return;
         }
 
+        // 单请求在途：上一轮尚未返回时不堆叠新请求，等
+        // PollPendingPresenceRequest 在后续帧取回结果再继续。
+        if (_presenceRequestInFlight)
+        {
+            return;
+        }
+
         var clock = Stopwatch.StartNew();
 
         _refreshTick = tick;
@@ -1426,21 +1513,119 @@ public class MainMenuUIScript : MonoBehaviour
             PanelStep($"[MainMenuUI] refresh: requesting the online player presences (tick {tick}, frame {Time.frameCount})");
         }
 
-        var response = FikaRequestHandler.GetPlayerPresences();
+        var cts = new CancellationTokenSource();
+        _presenceRequestCts = cts;
+        _presenceRequestId++;
+        _presencePendingTick = tick;
+        _presencePendingSource = source;
+        _presencePendingNextSeconds = nextSeconds;
+        _presencePendingRebuildAlways = rebuildAlways;
+        _presencePendingClock = clock;
+        _presencePendingFrame = Time.frameCount;
+
+        try
+        {
+            // 真正的异步请求：传输与解码在线程池上完成，主线程只在这里发起，
+            // 结果由 Pump 在后续帧轮询取回（见 PollPendingPresenceRequest）。
+            _presenceTask = FikaRequestHandler.GetPlayerPresencesAsync(cts.Token);
+        }
+        catch (Exception)
+        {
+            CancelPresenceRequest();
+            throw;
+        }
+
+        _presenceRequestInFlight = true;
+    }
+
+    /// <summary>
+    /// 在主线程轮询在途的在线名单请求。这里绝不在后台线程触碰 Unity 对象：
+    /// 只检查 <see cref="Task.IsCompleted"/> 并在 Update 的主线程上应用结果。
+    /// 已完成或已取消的过期应答会因请求编号不符而被丢弃。
+    /// </summary>
+    private void PollPendingPresenceRequest()
+    {
+        if (!_presenceRequestInFlight)
+        {
+            return;
+        }
+
+        var task = _presenceTask;
+        if (task is null || !task.IsCompleted)
+        {
+            return;
+        }
+
+        var requestId = _presenceRequestId;
+        var tick = _presencePendingTick;
+        var source = _presencePendingSource;
+        var nextSeconds = _presencePendingNextSeconds;
+        var rebuildAlways = _presencePendingRebuildAlways;
+        var clock = _presencePendingClock;
+        var frame = _presencePendingFrame;
+
+        _presenceRequestInFlight = false;
+        _presenceTask = null;
+        _presencePendingSource = null;
+        _presencePendingClock = null;
+
+        var cts = _presenceRequestCts;
+        _presenceRequestCts = null;
+        if (cts != null)
+        {
+            cts.Dispose();
+        }
+
+        if (requestId != _presenceRequestId || !_pumpArmed)
+        {
+            // 过期应答：请求在等待期间被取消，或面板泵已停止。
+            return;
+        }
+
+        if (task.IsCanceled)
+        {
+            return;
+        }
+
+        if (task.IsFaulted)
+        {
+            var exception = task.Exception is null ? null : task.Exception.GetBaseException();
+            ReportOnce(ref _refreshReported, $"[MainMenuUI] the player list could not be refreshed: {exception}");
+            return;
+        }
+
+        if (!EnsurePanelUsable())
+        {
+            return;
+        }
+
+        var response = task.Result;
+        var tookMs = clock is null ? 0L : clock.ElapsedMilliseconds;
+        ApplyPresenceResponse(response, tick, source, nextSeconds, rebuildAlways, tookMs, frame);
+    }
+
+    /// <summary>
+    /// 把一次已完成的在线名单应答应用到面板。来自旧同步漏斗的
+    /// 名单标识、行重建、计数改写与诊断输出都保持原样，只是现在
+    /// 发生在请求完成后的主线程 tick 上。
+    /// </summary>
+    private void ApplyPresenceResponse(FikaPlayerPresence[] response, int tick, string source, float nextSeconds,
+        bool rebuildAlways, long tookMs, int frame)
+    {
         if (response is null)
         {
             ReportOnce(ref _refreshReported, "[MainMenuUI] the server returned no player presence list; the panel keeps the previous content");
             
             // 应答到达之前不再改动这些行，因此这里实际发生的是“面板保留
             // 原有内容”。
-            ReportRefresh(source, -1, clock.ElapsedMilliseconds, nextSeconds, "render=none note=no-response");
+            ReportRefresh(source, -1, tookMs, nextSeconds, "render=none note=no-response");
             return;
         }
 
         
         if (tick <= 2)
         {
-            PanelStep($"[MainMenuUI] refresh: {response.Length} presence(s) received (tick {tick}, frame {Time.frameCount})");
+            PanelStep($"[MainMenuUI] refresh: {response.Length} presence(s) received (tick {tick}, frame {frame})");
         }
         ScheduleFasterRefreshWhenEmpty(response.Length);
 
@@ -1483,13 +1668,13 @@ public class MainMenuUIScript : MonoBehaviour
 
         if (tick <= 2)
         {
-            PanelStep($"[MainMenuUI] refresh: the refresh funnel returned (tick {tick}, frame {Time.frameCount}); the coroutine is about to yield");
+            PanelStep($"[MainMenuUI] refresh: the refresh funnel returned (tick {tick}, frame {frame}); the coroutine is about to yield");
         }
         // 看门狗标记从此由 Pump 驱动；这仍是该漏斗的最后一行：
         // 即 *引擎* 仍为本面板持有什么。
         VerifyEngineView();
 
-        ReportRefresh(reportedSource, response.Length, clock.ElapsedMilliseconds, nextSeconds,
+        ReportRefresh(reportedSource, response.Length, tookMs, nextSeconds,
             (rebuild ? "render=rows rows=" : "render=kept rows=") + (_players?.Count ?? -1));
     }
 
@@ -1937,5 +2122,3 @@ public class MainMenuUIScript : MonoBehaviour
         FikaRequestHandler.SetPresence(data);
     }
 }
-
-

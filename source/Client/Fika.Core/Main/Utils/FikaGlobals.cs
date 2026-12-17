@@ -17,6 +17,7 @@ using EFT;
 using EFT.InputSystem;
 using EFT.Interactive;
 using EFT.InventoryLogic;
+using EFT.Quests;
 using EFT.UI;
 using Fika.Core.Main.GameMode;
 using Fika.Core.Main.Players;
@@ -321,17 +322,71 @@ public static class FikaGlobals
     /// </summary>
     /// <param name="scav">是否应返回 scav profile</param>
     /// <returns>所选阵营的裁剪版 <see cref="Profile"/></returns>
-    public static Profile GetLiteProfile(bool scav)
-    {
-        var profile = GetProfile(scav);
-        ProfileDescriptor liteDescriptor = new(profile, SearchControllerSerializer)
+	public static Profile GetLiteProfile(bool scav)
+	{
+		var profile = GetProfile(scav);
+		ProfileDescriptor liteDescriptor = new(profile, SearchControllerSerializer)
         {
             Encyclopedia = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, bool>(),
             InsuredItems = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<InsuredProfileItems>(0),
             TaskConditionCounters = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, TaskConditionCounterDescriptor>()
-        };
-        return new(liteDescriptor);
-    }
+		};
+		return new(liteDescriptor);
+	}
+
+	/// <summary>
+	/// 赛前大厅名单使用的精简 Profile：只保留 Info、外观/装备和少量重建必需字段。
+	/// 不用于战局内的角色包；战局角色仍使用完整 Profile 与原始字节转发。
+	/// </summary>
+	public static Profile GetLobbyProfile(Profile profile)
+	{
+		if (profile == null)
+		{
+			return null;
+		}
+
+		try
+		{
+			ProfileDescriptor source = new(profile, SearchControllerSerializer);
+			InventoryDescriptor fullInventory = source.Inventory;
+			source.Inventory = new InventoryDescriptor
+			{
+				Equipment = fullInventory?.Equipment,
+				FastAccess = new Il2CppSystem.Collections.Generic.Dictionary<EBoundItem, MongoID>(),
+				FavoriteItemsStorage = new Il2CppSystem.Collections.Generic.List<MongoID>(),
+				CheckInventoryHash = fullInventory?.CheckInventoryHash ?? true,
+				DiscardLimits = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>()
+			};
+			source.Encyclopedia = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, bool>();
+			source.InsuredItems = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<InsuredProfileItems>(0);
+			source.TaskConditionCounters = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, TaskConditionCounterDescriptor>();
+			source.QuestsData = new Il2CppSystem.Collections.Generic.List<QuestStatusData>();
+			source.AchievementsData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+			source.PrestigeData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+			source.VariableData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+			source.TradersInfo = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, TraderInfoDescriptor>();
+			source.WishList = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, byte>();
+			source.CheckedMagazines = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+			source.CheckedChambers = new Il2CppSystem.Collections.Generic.List<MongoID>();
+			source.ReadQuestData = new Il2CppSystem.Collections.Generic.HashSet<MongoID>();
+			source.UnlockedLocations = new Il2CppSystem.Collections.Generic.HashSet<string>();
+			source.PerkIds = new Il2CppSystem.Collections.Generic.HashSet<MongoID>();
+			source.SeasonalRewards = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, SeasonalRewardData>();
+			source.BattlePassDocumentLimitData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, Profile.BattlePassDocumentLimitData>();
+			source.BattlePassProgress = new Il2CppSystem.Collections.Generic.List<BattlePassProgressData>();
+			source.Bonuses = new Il2CppInterop.Runtime.InteropTypes.Arrays.Il2CppReferenceArray<BonusDescriptor>(0);
+			source.Hideout = null;
+			source.RagfairInfo = null;
+			source.Ending = null;
+			return new Profile(source);
+		}
+		catch (System.Exception ex)
+		{
+			FikaGlobals.LogWarning("[LobbyProfile] could not trim a lobby profile; keeping the original: " +
+				ex.GetType().Name + ": " + ex.Message, "GetLobbyProfile");
+			return profile;
+		}
+	}
 
     /// <summary>
     /// 从 <see cref="TacticalComboVisualController"/> 获取状态

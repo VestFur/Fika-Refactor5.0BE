@@ -632,6 +632,15 @@ public class LiteNetPeer : IPEndPoint
     public void Send(ReadOnlySpan<byte> data, DeliveryMethod deliveryMethod) =>
         SendInternal(data, 0, deliveryMethod, null);
 
+    /// <summary>
+    /// Send data to peer on a specific channel.
+    /// </summary>
+    /// <param name="data">Data</param>
+    /// <param name="deliveryMethod">Send options (reliable, unreliable, etc.)</param>
+    /// <param name="channelNumber">LiteNetLib channel number (must be below ChannelsCount)</param>
+    public void Send(ReadOnlySpan<byte> data, DeliveryMethod deliveryMethod, byte channelNumber) =>
+        SendInternal(data, channelNumber, deliveryMethod, null);
+
     protected void SendInternal(
         ReadOnlySpan<byte> data,
         byte channelNumber,

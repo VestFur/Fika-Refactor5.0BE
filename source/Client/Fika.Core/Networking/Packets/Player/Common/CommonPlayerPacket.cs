@@ -50,7 +50,10 @@ public sealed class CommonPlayerPacket : INetReusable
 
     public void Flush()
     {
-        CommonSubPacketPoolManager.Instance.ReturnPacket(Type, SubPacket);
+        if (SubPacket != null)
+        {
+            CommonSubPacketPoolManager.Instance.ReturnPacket(Type, SubPacket);
+        }
         SubPacket = null;
         Type = default;
     }

@@ -455,6 +455,8 @@ public sealed class CoopGame : BaseLocalGame<EftGamePlayerOwner>, IFikaGame, ICl
 		await FikaRequestHandler.UpdatePlayerSpawn(new PlayerSpawnRequest(FikaBackendUtils.Profile.ProfileId, FikaBackendUtils.GroupId));
 		fikaPlayer.SpawnPoint = GameController.SpawnPoint;
 		await NetManagerUtils.SetupGameVariables(fikaPlayer);
+		coopHandler.RecordCharacterSyncIdentity(fikaPlayer.NetId, fikaPlayer.Profile,
+			fikaPlayer.InventoryController.CurrentId, fikaPlayer.InventoryController.NextOperationId);
 		if (!GameController.IsServer)
 		{
 			AnnounceCharacter(fikaPlayer);

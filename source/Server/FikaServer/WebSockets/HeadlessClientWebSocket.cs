@@ -1,4 +1,4 @@
-﻿using FikaServer.Helpers;
+using FikaServer.Helpers;
 using FikaServer.Models.Enums;
 using FikaServer.Models.Fika.Headless;
 using FikaServer.Models.Fika.WebSocket.Notifications;
@@ -118,7 +118,8 @@ public class HeadlessClientWebSocket(HeadlessHelper headlessHelper, HeadlessServ
 
         var name = headlessHelper.GetHeadlessNickname(userSessionID);
 
-        await webhookService.SendWebhookMessage($"Headless client {name} has connected");
+        // webhook 走后台有界队列，不让外部 HTTP 拖住 Headless 连接处理。
+        webhookService.QueueWebhookMessage($"Headless client {name} has connected");
         await notificationWebSocket.BroadcastAsync(new HeadlessConnectedNotification
         {
             Name = name

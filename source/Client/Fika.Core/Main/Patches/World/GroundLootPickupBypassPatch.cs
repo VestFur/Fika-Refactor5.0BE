@@ -68,7 +68,6 @@ internal sealed class InteractionContextHelper_PickupAction_Patch : ModulePatch
         //                  "Ground Loot Pickup Auto Fallback" = false 会关闭该开关）
         if (!GroundLootPickup.BypassEnabled)
         {
-            GroundLootPickup.DiagNativeTake(__0, __2);
             return true;
         }
 
@@ -353,13 +352,6 @@ internal static class GroundLootPickup
         }
     }
 
-    /// <summary>对当前拾取路径的一段描述，附加到 [LootDiag] 行之后。</summary>
-    internal static string DescribeSwitch()
-    {
-        return $"mode={Mode} switches={_switchCount} lastRelease={_lastReleaseReason} " +
-            $"autoFallback={(AutoFallbackEnabled ? "on" : "off")} role={Role}";
-    }
-
     /// <summary>
     /// 记录最后执行的是哪一次释放，这样“交互状态为何被丢弃”就可以从
     /// 任意一行 [LootDiag] 读出，而无需交叉比对整份日志。
@@ -573,46 +565,11 @@ internal static class GroundLootPickup
             return;
         }
 
-        var previous = DescribeSwitch();
         _autoSwitched = false;
         _switchCount = 0;
         _lastReleaseReason = "none";
         _nextModeDiagTime = 0f;
             }
-
-    /// <summary>
-    /// 报告原生拾取动作即将处理的这一次交互，这样下一场战局
-    /// 就能说出某次拾取走了哪条路径，以及这个客户端究竟是否把该物品当作网络
-    /// 对象看到（analysis/pickup-stuck-again）。按物品节流，因此按住交互键
-    /// 也不会刷爆日志。
-    /// </summary>
-    private static readonly System.Collections.Generic.Dictionary<string, float> DiagSeen = new();
-
-    internal static void DiagNativeTake(Player player, Item item)
-    {
-        try
-        {
-            var key = item.Id.ToString();
-            lock (DiagSeen)
-            {
-                var now = Time.realtimeSinceStartup;
-                if (DiagSeen.TryGetValue(key, out var last) && now - last < 1f)
-                {
-                    return;
-                }
-                if (DiagSeen.Count > 256)
-                {
-                    DiagSeen.Clear();
-                }
-                DiagSeen[key] = now;
-            }
-
-            var observed = item.TryCast<EFT.Interactive.ObservedLootItem>() != null;
-                    }
-        catch (Exception exception)
-        {
-                    }
-    }
 
     // 按住按键时原生交互动作会反复触发，而过去每次
     // 调用都会派发自己的操作。第二次会被主机拒绝

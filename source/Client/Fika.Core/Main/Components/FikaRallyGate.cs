@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using CommonAssets.Scripts.Cutscenes;
+using EFT;
 using EFT.GameTriggers;
 using Fika.Core.Main.Utils;
 using Fika.Core.Networking;
@@ -77,19 +78,34 @@ internal static class FikaRallyGate
     /// </summary>
     internal static bool IncludeEveryParticipant = true;
 
+    /// <summary>
+    /// Icebreaker 更衣室的剧情 CG 触发区。原生 BoxCollider 只覆盖房间前部（约到 z=22.75），
+    /// 房间本身延伸到 z≈27.81；6–8 人时后排玩家站在触发区外，全员计数永远凑不满。
+    /// 开启（默认）时，在 Icebreaker 开局后把 rally_point_cutscene 的 BoxCollider 改写成
+    /// 整个 Cabin_fittingroom_01 房间的碰撞体包围盒；关闭时保留原触发范围。
+    /// </summary>
+    internal static bool ExpandIcebreakerCutsceneZone = true;
+
     /// <summary>在没有任何变化的情况下，状态行重复输出的间隔。</summary>
     private const float RefreshSeconds = 60f;
 
     /// <summary>集合触发事件可以回溯多久，超过该时间后新进程不再归因于它。</summary>
     private const float RallyWindowSeconds = 3f;
 
-    private static readonly Dictionary<string, string> Lines = new(StringComparer.Ordinal);
-    private static readonly Dictionary<string, float> LinesAt = new(StringComparer.Ordinal);
+    private const string IcebreakerLocationId = "icebreaker";
+    private const string CutsceneRallyTriggerId = "rally_point_cutscene";
+    private const string CutsceneTriggerObjectName = "Icebreaker_StartCutsceneTrigger";
+    private const string FittingRoomRootName = "Cabin_fittingroom_01";
+    private const string FittingRoomColliderName = "Cabin_fittingroom_01_COLLIDER";
+
     private static readonly Dictionary<int, float> ProcessSeen = new();
     private static readonly Dictionary<int, Dictionary<int, float>> Signals = new();
     private static float _nextScan;
     private static float _lastEmit = -1f;
     private static string _lastEmitZone;
+    private static IntPtr _zoneExpansionWorld;
+    private static float _nextZoneExpansionAttempt;
+    private static int _zoneExpansionAttempts;
 
     internal static bool InFika => FikaBackendUtils.ClientType != EClientType.None;
 
@@ -133,13 +149,14 @@ internal static class FikaRallyGate
 
     internal static void Reset()
     {
-        Lines.Clear();
-        LinesAt.Clear();
         ProcessSeen.Clear();
         Signals.Clear();
         _nextScan = 0f;
         _lastEmit = -1f;
         _lastEmitZone = null;
+        _zoneExpansionWorld = IntPtr.Zero;
+        _nextZoneExpansionAttempt = 0f;
+        _zoneExpansionAttempts = 0;
     }
 
     /// <summary>
@@ -147,54 +164,77 @@ internal static class FikaRallyGate
     /// 诊断状态行。该采样是一次全场景的 FindObjectsOfType（在 Streets 实测 154 ms；
     /// 限流前每场战局 35 次，限流后每 300 秒一次），而闸门逻辑
     /// （GetAliveHumanPlayerCount / CheckAllPlayersInZone / EmitTrigger）从不读取它的结果——闸门的
-    /// 状态来自区域自身的原生事件。因此这里直接移除周期性扫描，而不是把它拉长：
-    /// 状态行仍由触发路径通过 ZoneLine() 写入。
+    /// 状态来自区域自身的原生事件。因此这里直接移除周期性扫描，而不是把它拉长。
     /// Tick() 保留为 tick 入口，这样无需改动任何调用点。
     /// </summary>
-    internal static void Tick()
+    internal static void Tick(GameWorld world)
     {
-        if (!InFika) return;
-    }
-
-
-    /// <summary>
-    /// 闸门行：谁在场内、闸门等待什么、该数字来自何处以及判定结论。
-    /// 其中任一项发生变化时写入，其余情况每分钟写一次。
-    /// </summary>
-    internal static void ZoneLine(TriggerRallyZone zone, string source)
-    {
-        if (zone == null) return;
-        string id;
-        int here;
-        bool triggered;
-        bool localIn;
-        try
+        if (!InFika || world == null || !ExpandIcebreakerCutsceneZone) return;
+        var worldPointer = world.Pointer;
+        if (_zoneExpansionWorld == worldPointer) return;
+        if (UnityEngine.Time.unscaledTime < _nextZoneExpansionAttempt) return;
+        if (world.MainPlayer == null) return;
+        _nextZoneExpansionAttempt = UnityEngine.Time.unscaledTime + 1f;
+        _zoneExpansionAttempts++;
+        if (!string.Equals(world.LocationId, IcebreakerLocationId, StringComparison.OrdinalIgnoreCase))
         {
-            id = zone._triggerId;
-            here = zone._playersInside == null ? 0 : zone._playersInside.Count;
-            triggered = zone._wasTriggered;
-            localIn = zone._localPlayerInZone;
+            _zoneExpansionWorld = worldPointer;
+            return;
         }
-        catch (Exception) { return; }
-        var expected = ExpectedParticipants();
+        if (TryExpandIcebreakerCutsceneZone())
+        {
+            _zoneExpansionWorld = worldPointer;
+            return;
+        }
+        if (_zoneExpansionAttempts >= 30)
+        {
+            _zoneExpansionWorld = worldPointer;
+            FikaGlobals.LogWarning("[RallyDiag] phase=zone-expand side=" + Side + " trigger='" + CutsceneRallyTriggerId + "' room='" + FittingRoomRootName + "' failed=not-found-or-not-ready -> kept native trigger bounds", nameof(FikaRallyGate));
+        }
     }
 
     /// <summary>
-    /// 计数补丁的行：它在原生方法给出的结果（<c>native=</c>）旁边，
-    /// 记下闸门现在使用的数字（<c>expected=</c>）。正是这一行点明了某场战局
-    /// “正在等待玩家 N/M”的来源：远高于战局自身玩家数的 <c>native=</c> 就是那个坏掉的数字。
+    /// 把 rally_point_cutscene 的触发盒扩到 Cabin_fittingroom_01 的整个房间碰撞体范围。
+    /// 房间或触发器尚未加载时返回 false，由 Tick 下一秒再试；转换按触发器的本地空间计算，
+    /// 因此不依赖两者的世界坐标轴是否重合。
     /// </summary>
-    internal static void CountLine(TriggerRallyZone zone, int native, int applied)
+    private static bool TryExpandIcebreakerCutsceneZone()
     {
-        if (zone == null) return;
-        string id;
-        int here;
         try
         {
-            id = zone._triggerId;
-            here = zone._playersInside == null ? 0 : zone._playersInside.Count;
+            var triggerObject = GameObject.Find(CutsceneTriggerObjectName);
+            if (triggerObject == null) return false;
+            var target = triggerObject.GetComponent<TriggerRallyZone>();
+            if (target == null) return false;
+            string id = null;
+            try { id = target._triggerId; } catch (Exception) { }
+            if (!string.Equals(id, CutsceneRallyTriggerId, StringComparison.Ordinal)) return false;
+
+            var roomRoot = GameObject.Find(FittingRoomRootName);
+            if (roomRoot == null) return false;
+            var roomColliderTransform = roomRoot.transform.Find(FittingRoomColliderName);
+            if (roomColliderTransform == null) return false;
+            var roomCollider = roomColliderTransform.GetComponent<MeshCollider>();
+            var box = target.GetComponent<BoxCollider>();
+            if (roomCollider == null || box == null) return false;
+
+            var roomBounds = roomCollider.bounds;
+            if (roomBounds.size.x <= 0f || roomBounds.size.y <= 0f || roomBounds.size.z <= 0f) return false;
+            var triggerTransform = box.transform;
+            var localCenter = triggerTransform.InverseTransformPoint(roomBounds.center);
+            var localSize = triggerTransform.InverseTransformVector(roomBounds.size);
+            localSize = new Vector3(Mathf.Abs(localSize.x), Mathf.Abs(localSize.y), Mathf.Abs(localSize.z));
+            if (localSize.x <= 0f || localSize.y <= 0f || localSize.z <= 0f) return false;
+
+            box.center = localCenter;
+            box.size = localSize;
+            FikaGlobals.LogInfo("[RallyDiag] phase=zone-expand side=" + Side + " trigger='" + CutsceneRallyTriggerId + "' room='" + FittingRoomRootName + "' center=" + localCenter + " size=" + localSize, nameof(FikaRallyGate));
+            return true;
         }
-        catch (Exception) { return; }
+        catch (Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -318,50 +358,6 @@ internal static class FikaRallyGate
     {
         if (!AllowSkipWithoutAllViewers || SkipVoteTimeoutSeconds <= 0) return false;
         return ProcessAge(processId) >= SkipVoteTimeoutSeconds;
-    }
-
-    /// <summary>写入某个进程的跳过行（主机：统计之后；客户端：收到之后）。</summary>
-    internal static void SkipLine(string key, int processId, int voteYes, int voteNo, int viewers, string result, string detail)
-    {
-    }
-
-    /// <summary>跳过行的客户端那一半：本机被告知了什么，又回答了什么。</summary>
-    internal static void SkipReceived(CutsceneSkipIntentionEventFromServer intention)
-    {
-        if (intention == null) return;
-        var skipping = 0;
-        try { skipping = intention.SkippingPlayerIds?.Length ?? 0; }
-        catch (Exception) { }
-        var players = 0;
-        try { players = intention.PlayersCount; }
-        catch (Exception) { }
-        SkipLine("skiprecv:" + intention.ProcessId, intention.ProcessId, skipping, Math.Max(0, players - skipping),
-            players, "received", "the host broadcast a skip vote and this machine is expected to vote too");
-    }
-
-    /// <summary>本地长按（hold）的跳过行：本机即将发送自己的投票。</summary>
-    internal static void SkipSent(CutscenesClientController controller, bool wantsToSkip)
-    {
-        if (controller == null) return;
-        int processId;
-        string cutscene;
-        bool ui;
-        try
-        {
-            processId = controller._cutsceneProcessId;
-            cutscene = controller._cutsceneId;
-            ui = controller._skipUiActive;
-        }
-        catch (Exception) { return; }
-    }
-
-    /// <summary>主机通知本机执行跳过：在每个对等端上都会写入。</summary>
-    internal static void SkipApplied(CutsceneSkipEventFromServer skip)
-    {
-        if (skip == null) return;
-        var processId = 0;
-        try { processId = skip.processId; }
-        catch (Exception) { }
     }
 
     private static string Id(string value) => string.IsNullOrEmpty(value) ? "-" : value;

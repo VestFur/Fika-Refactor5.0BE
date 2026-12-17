@@ -12,6 +12,7 @@ public sealed class ExfilCountdown : IPoolSubPacket
 {
     public string ExfilName;
     public float ExfilStartTime;
+    public string[] SharedPaidProfileIds;
 
     private ExfilCountdown() { }
 
@@ -20,11 +21,12 @@ public sealed class ExfilCountdown : IPoolSubPacket
         return new ExfilCountdown();
     }
 
-    public static ExfilCountdown FromValue(string exfilName, float exfilStartTime)
+    public static ExfilCountdown FromValue(string exfilName, float exfilStartTime, string[] sharedPaidProfileIds = null)
     {
         var packet = GenericSubPacketPoolManager.Instance.GetPacket<ExfilCountdown>(EGenericSubPacketType.ExfilCountdown);
         packet.ExfilName = exfilName;
         packet.ExfilStartTime = exfilStartTime;
+        packet.SharedPaidProfileIds = sharedPaidProfileIds;
         return packet;
     }
 
@@ -72,6 +74,7 @@ public sealed class ExfilCountdown : IPoolSubPacket
                     {
                         FikaGlobals.LogInfo($"[CarExtract] kept the local activation: point '{ExfilName}' " +
                             $"local={currentStart}, host={ExfilStartTime}, queued {exfiltrationPoint.QueuedPlayers?.Count ?? 0}");
+                        ApplySharedPayment(exfiltrationPoint, coopHandler.MyPlayer);
                         return;
                     }
 
@@ -90,6 +93,7 @@ public sealed class ExfilCountdown : IPoolSubPacket
                         FikaGlobals.LogInfo($"[CarExtract] activation received: point '{ExfilName}' " +
                             $"countdown set to {ExfilStartTime}, queued {exfiltrationPoint.QueuedPlayers?.Count ?? 0}");
                     }
+                    ApplySharedPayment(exfiltrationPoint, coopHandler.MyPlayer);
                     return;
                 }
             }
@@ -113,6 +117,7 @@ public sealed class ExfilCountdown : IPoolSubPacket
                         {
                             secretExfiltration.Status = EExfiltrationStatus.Countdown;
                         }
+                        ApplySharedPayment(secretExfiltration, coopHandler.MyPlayer);
                         return;
                     }
                 }
@@ -122,21 +127,75 @@ public sealed class ExfilCountdown : IPoolSubPacket
         }
     }
 
+    private void ApplySharedPayment(ExfiltrationPoint point, FikaPlayer localPlayer)
+    {
+        if (FikaBackendUtils.IsServer || SharedPaidProfileIds == null || SharedPaidProfileIds.Length == 0 || localPlayer == null)
+        {
+            return;
+        }
+
+        var profileId = localPlayer.ProfileId;
+        var shared = false;
+        for (int i = 0; i < SharedPaidProfileIds.Length; i++)
+        {
+            if (SharedPaidProfileIds[i] == profileId)
+            {
+                shared = true;
+                break;
+            }
+        }
+
+        if (!shared || Fika.Core.Main.Components.FikaExfilManager.HasPlayerPaid(point, localPlayer))
+        {
+            return;
+        }
+
+        // 主机在共享付款时只会在主机这一侧把队友写进 QueuedPlayers。客机本地
+        // 的付费需求仍然显示“未付款”，倒计时结束时 UnmetRequirements 会阻止
+        // 本地撤离，玩家也可能再点一次付款（主机随后会以“已付款”拒绝并触发
+        // 整包物品重同步）。这里把主机共享的名单同步到本机点位。
+        point.OnItemTransferred(localPlayer);
+        FikaGlobals.LogInfo($"[CarExtract] the host shared its payment with this client at '{point.Settings.Name}'; " +
+            $"local point now queues {profileId}, queued {point.QueuedPlayers?.Count ?? 0}");
+    }
+
     public void Serialize(NetDataWriter writer)
     {
         writer.Put(ExfilName);
         writer.Put(ExfilStartTime);
+        var sharedCount = SharedPaidProfileIds?.Length ?? 0;
+        writer.Put(sharedCount);
+        for (int i = 0; i < sharedCount; i++)
+        {
+            writer.Put(SharedPaidProfileIds[i]);
+        }
     }
 
     public void Deserialize(NetDataReader reader)
     {
         ExfilName = reader.GetString();
         ExfilStartTime = reader.GetFloat();
+        SharedPaidProfileIds = null;
+        if (reader.AvailableBytes <= 0)
+        {
+            // 旧版本主机只发“点名字 + 开始时间”，没有共享付款名单。
+            return;
+        }
+        var sharedCount = reader.GetInt();
+        if (sharedCount > 0)
+        {
+            SharedPaidProfileIds = new string[sharedCount];
+            for (int i = 0; i < sharedCount; i++)
+            {
+                SharedPaidProfileIds[i] = reader.GetString();
+            }
+        }
     }
 
     public void Dispose()
     {
         ExfilName = null;
         ExfilStartTime = 0f;
+        SharedPaidProfileIds = null;
     }
 }

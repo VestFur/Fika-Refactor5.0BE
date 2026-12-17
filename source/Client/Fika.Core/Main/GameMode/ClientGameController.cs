@@ -55,14 +55,39 @@ public class ClientGameController : BaseGameController
 		Logger.LogInfo("Waiting for host init");
 		_abstractGame.SetMatchmakerStatus("F_UI_WaitForHostFinishInit".Localized());
 		FikaClient client = FikaSingleton<FikaClient>.Instance;
+		float startedAt = Time.realtimeSinceStartup;
+		int hostInitCeiling = LoadSyncGate.ClientCeilingSeconds(FikaBackendUtils.IsTransit);
+		float nextReport = LoadSyncGate.ClientSilentWarnSeconds;
 		WaitForEndOfFrame waitForEndOfFrame = new WaitForEndOfFrame();
 		do
 		{
 			yield return waitForEndOfFrame;
+			if (!client.HostReady)
+			{
+				NetPeer serverConnection = client.ServerConnection;
+				if (serverConnection == null || serverConnection.ConnectionState != ConnectionState.Connected)
+				{
+					throw new System.InvalidOperationException("Connection to the raid host was lost while waiting for the host to finish its raid initialisation (HostReady). " + DescribeHostReadyWait(Time.realtimeSinceStartup - startedAt));
+				}
+				float num = Time.realtimeSinceStartup - startedAt;
+				if (num >= (float)hostInitCeiling)
+				{
+					throw new System.InvalidOperationException("This client waited " + hostInitCeiling + "s for the host to finish its raid initialisation (HostReady was never set). " + DescribeHostReadyWait(num) + " - see the [LoadSync] lines for the host's side.");
+				}
+				if (num >= nextReport)
+				{
+					nextReport = num + 15f;
+					LoadSync.Warn("ClientGameController.WaitForHostInit", DescribeHostReadyWait(num) + " => the host has not set HostReady yet; the wait continues until " + hostInitCeiling + "s");
+				}
+			}
 		}
 		while (!client.HostReady);
 		LootItems = null;
 		Logger.LogInfo("Host init complete");
+		string DescribeHostReadyWait(float elapsed)
+		{
+			return "stage=host-init role=client hostLoaded=" + client.HostLoaded + " hostReady=" + client.HostReady + " responses=" + client.HostResponseCount + " elapsed=" + elapsed.ToString("0") + "s, " + LoadSync.DescribePeerTraffic() + ", " + DescribeLocalProgress() + " (" + LoadSync.DescribeScreen() + ")";
+		}
 	}
 
 	public override async Task WaitForHostToStart()
@@ -107,7 +132,9 @@ public class ClientGameController : BaseGameController
 		float charactersStartedAt = Time.realtimeSinceStartup;
 		int charactersCeiling = LoadSyncGate.ClientCeilingSeconds(FikaBackendUtils.IsTransit);
 		float nextCharacterReport = 0f;
-		int silentSeconds = 0;
+		float lastResponseAt = Time.realtimeSinceStartup;
+		float silentSeconds = 0f;
+		float nextSilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
 		int lastResponseCount = client.HostResponseCount;
 		float nextCharacterReannounce = 5f;
 		int characterReannounces = 0;
@@ -127,12 +154,10 @@ public class ClientGameController : BaseGameController
 				if (client.HostResponseCount != lastResponseCount)
 				{
 					lastResponseCount = client.HostResponseCount;
-					silentSeconds = 0;
+					lastResponseAt = Time.realtimeSinceStartup;
+					nextSilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
 				}
-				else
-				{
-					silentSeconds++;
-				}
+				silentSeconds = Time.realtimeSinceStartup - lastResponseAt;
 				float num2 = Time.realtimeSinceStartup - charactersStartedAt;
 				if (num2 >= nextCharacterReport)
 				{
@@ -154,9 +179,10 @@ public class ClientGameController : BaseGameController
 						missingChecks++;
 					}
 				}
-				if (silentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && silentSeconds % 15 == 0)
+				if (silentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && silentSeconds >= nextSilentWarnSeconds)
 				{
-					LoadSync.Warn("ClientGameController.WaitForOtherPlayersToLoad", DescribeCharacterWait(num, silentSeconds, num2) + " => no application-level response for " + silentSeconds + "s while the transport is connected: the host's main thread is most likely loading its own copy of the raid; the wait continues until " + charactersCeiling + "s");
+					nextSilentWarnSeconds = silentSeconds + 15f;
+					LoadSync.Warn("ClientGameController.WaitForOtherPlayersToLoad", DescribeCharacterWait(num, silentSeconds, num2) + " => no application-level response for " + silentSeconds.ToString("0") + "s while the transport is connected: the host's main thread is most likely loading its own copy of the raid; the wait continues until " + charactersCeiling + "s");
 				}
 				if (num2 >= (float)charactersCeiling)
 				{
@@ -167,7 +193,13 @@ public class ClientGameController : BaseGameController
 		}
 		finally
 		{
-			Logger.LogWarning("[CharGate] the load gate restores the per-frame network budget to " + gateBudgetBefore + " (humans=" + _coopHandler.AmountOfHumans + "/" + ExpectedHumans() + ")");
+			NetManager netClient = client.NetClient;
+			if (netClient != null && netClient.MaxEventsPerPoll == 0)
+			{
+				netClient.MaxEventsPerPoll = gateBudgetBefore;
+			}
+			string restoredBudget = (netClient == null) ? "unavailable (no NetClient)" : netClient.MaxEventsPerPoll.ToString();
+			Logger.LogWarning("[CharGate] the load gate restores the per-frame network budget to " + restoredBudget + " (was " + gateBudgetBefore + ", humans=" + _coopHandler.AmountOfHumans + "/" + ExpectedHumans() + ")");
 		}
 		InformationPacket packet = new InformationPacket
 		{
@@ -177,7 +209,9 @@ public class ClientGameController : BaseGameController
 		float readyStartedAt = Time.realtimeSinceStartup;
 		int readyCeiling = LoadSyncGate.ClientCeilingSeconds(FikaBackendUtils.IsTransit);
 		float nextReadyReport = 0f;
-		int readySilentSeconds = 0;
+		float lastReadyResponseAt = Time.realtimeSinceStartup;
+		float readySilentSeconds = 0f;
+		float nextReadySilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
 		int lastReadyResponseCount = client.HostResponseCount;
 		do
 		{
@@ -188,20 +222,19 @@ public class ClientGameController : BaseGameController
 			if (client.HostResponseCount != lastReadyResponseCount)
 			{
 				lastReadyResponseCount = client.HostResponseCount;
-				readySilentSeconds = 0;
+				lastReadyResponseAt = Time.realtimeSinceStartup;
+				nextReadySilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
 			}
-			else
-			{
-				readySilentSeconds++;
-			}
+			readySilentSeconds = Time.realtimeSinceStartup - lastReadyResponseAt;
 			float num4 = Time.realtimeSinceStartup - readyStartedAt;
 			if (num4 >= nextReadyReport)
 			{
 				nextReadyReport = num4 + 5f;
 			}
-			if (readySilentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && readySilentSeconds % 15 == 0)
+			if (readySilentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && readySilentSeconds >= nextReadySilentWarnSeconds)
 			{
-				LoadSync.Warn("ClientGameController.WaitForOtherPlayersToLoad", DescribeReadyWait(num3, readySilentSeconds, num4) + " => no application-level response for " + readySilentSeconds + "s while the transport is connected; the wait continues until " + readyCeiling + "s");
+				nextReadySilentWarnSeconds = readySilentSeconds + 15f;
+				LoadSync.Warn("ClientGameController.WaitForOtherPlayersToLoad", DescribeReadyWait(num3, readySilentSeconds, num4) + " => no application-level response for " + readySilentSeconds.ToString("0") + "s while the transport is connected; the wait continues until " + readyCeiling + "s");
 			}
 			if (num4 >= (float)readyCeiling)
 			{
@@ -214,7 +247,7 @@ public class ClientGameController : BaseGameController
 			RemoteNetId = client.NetId
 		};
 		client.SendData(ref packet2, DeliveryMethod.ReliableOrdered);
-		string DescribeCharacterWait(int expectedHumans, int silentFor, float elapsed)
+		string DescribeCharacterWait(int expectedHumans, float silentFor, float elapsed)
 		{
 			List<int> list2 = new List<int>();
 			foreach (FikaPlayer humanPlayer in _coopHandler.HumanPlayers)
@@ -235,7 +268,7 @@ public class ClientGameController : BaseGameController
 			string text2 = string.Join(",", list3);
 			return "stage=characters role=client humans=" + _coopHandler.AmountOfHumans + "/" + expectedHumans + " have=[" + text + "] registered=[" + text2 + "] playerAmount=" + networkManager.PlayerAmount + " responses=" + client.HostResponseCount + " hostLoaded=" + client.HostLoaded + " hostReady=" + client.HostReady + " elapsed=" + elapsed.ToString("0") + "s, " + LoadSync.DescribePeerTraffic() + ", " + DescribeLocalProgress() + " (" + LoadSync.DescribeScreen() + ")";
 		}
-		string DescribeReadyWait(int expectedPlayers, int silentFor, float elapsed)
+		string DescribeReadyWait(int expectedPlayers, float silentFor, float elapsed)
 		{
 			return "stage=ready role=client readyClients=" + client.ReadyClients + "/" + expectedPlayers + " playerAmount=" + networkManager.PlayerAmount + " responses=" + client.HostResponseCount + " hostLoaded=" + client.HostLoaded + " hostReady=" + client.HostReady + " elapsed=" + elapsed.ToString("0") + "s, " + LoadSync.DescribePeerTraffic() + ", " + DescribeLocalProgress() + " (" + LoadSync.DescribeScreen() + ")";
 		}
@@ -399,7 +432,9 @@ public class ClientGameController : BaseGameController
 		float startedAt = Time.realtimeSinceStartup;
 		int hostInitCeiling = LoadSyncGate.ClientCeilingSeconds(FikaBackendUtils.IsTransit);
 		float nextReport = 0f;
-		int silentSeconds = 0;
+		float lastResponseAt = Time.realtimeSinceStartup;
+		float silentSeconds = 0f;
+		float nextSilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
 		int lastResponseCount = client.HostResponseCount;
 		do
 		{
@@ -413,20 +448,19 @@ public class ClientGameController : BaseGameController
 			if (client.HostResponseCount != lastResponseCount)
 			{
 				lastResponseCount = client.HostResponseCount;
-				silentSeconds = 0;
+				lastResponseAt = Time.realtimeSinceStartup;
+				nextSilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
 			}
-			else
-			{
-				silentSeconds++;
-			}
+			silentSeconds = Time.realtimeSinceStartup - lastResponseAt;
 			float num = Time.realtimeSinceStartup - startedAt;
 			if (num >= nextReport)
 			{
 				nextReport = num + 5f;
 			}
-			if (silentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && silentSeconds % 15 == 0)
+			if (silentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && silentSeconds >= nextSilentWarnSeconds)
 			{
-				LoadSync.Warn("ClientGameController.WaitForHostToLoad", DescribeHostInitWait(silentSeconds, num) + " => no application-level response for " + silentSeconds + "s while the transport is connected; the wait continues until " + hostInitCeiling + "s");
+				nextSilentWarnSeconds = silentSeconds + 15f;
+				LoadSync.Warn("ClientGameController.WaitForHostToLoad", DescribeHostInitWait(silentSeconds, num) + " => no application-level response for " + silentSeconds.ToString("0") + "s while the transport is connected; the wait continues until " + hostInitCeiling + "s");
 			}
 			if (num >= (float)hostInitCeiling)
 			{
@@ -435,7 +469,7 @@ public class ClientGameController : BaseGameController
 			await Task.Delay(1000);
 		}
 		while (!client.HostLoaded);
-		string DescribeHostInitWait(int silentFor, float elapsed)
+		string DescribeHostInitWait(float silentFor, float elapsed)
 		{
 			return "stage=host-init role=client hostLoaded=" + client.HostLoaded + " hostReady=" + client.HostReady + " responses=" + client.HostResponseCount + " elapsed=" + elapsed.ToString("0") + "s, " + LoadSync.DescribePeerTraffic() + ", " + DescribeLocalProgress() + " (" + LoadSync.DescribeScreen() + ")";
 		}

@@ -139,7 +139,28 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 
 	private readonly System.Collections.Generic.Dictionary<NetPeer, ushort> _characterSyncAcks = new System.Collections.Generic.Dictionary<NetPeer, ushort>();
 
+	private ushort _lastCharacterSyncVersion;
+
+	private ulong _lastCharacterSyncFingerprint;
+
+	internal bool CharacterSyncConfirmationActive { get; set; }
+
 	private readonly System.Collections.Generic.Dictionary<int, RawProfilePayload> _rawCharacterPayloads = new System.Collections.Generic.Dictionary<int, RawProfilePayload>();
+
+	private readonly System.Collections.Generic.Dictionary<Profile, RawProfilePayload> _rawVisualProfilePayloads = new System.Collections.Generic.Dictionary<Profile, RawProfilePayload>();
+
+	private readonly System.Collections.Generic.Dictionary<int, CachedCharacterProfilePayload> _rawCharacterProfilePayloads = new System.Collections.Generic.Dictionary<int, CachedCharacterProfilePayload>();
+
+	private sealed class CachedCharacterProfilePayload
+	{
+		public Profile Profile;
+
+		public MongoID ControllerId;
+
+		public ushort FirstOperationId;
+
+		public RawProfilePayload Raw;
+	}
 
 	private GameWorld _btrSpawnWorld;
 
@@ -777,12 +798,18 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 			logger2.LogInfo(bepInExInfoLogInterpolatedStringHandler);
 			_assignedPeerProfiles[peer] = profile.ProfileId;
 		}
-		if (!_visualProfiles.Any((System.Collections.Generic.KeyValuePair<Profile, bool> x) => x.Key.ProfileId == profile.ProfileId))
+		Profile lobbyProfile = FikaGlobals.GetLobbyProfile(profile) ?? profile;
+		if (!_visualProfiles.Any((System.Collections.Generic.KeyValuePair<Profile, bool> x) => x.Key.ProfileId == lobbyProfile.ProfileId))
 		{
-			_visualProfiles.Add(profile, (_visualProfiles.Count == 0) | flag);
+			_visualProfiles.Add(lobbyProfile, (_visualProfiles.Count == 0) | flag);
 		}
 		FikaBackendUtils.AddPartyMembers(_visualProfiles);
+		foreach (System.Collections.Generic.KeyValuePair<Profile, bool> visualProfile in _visualProfiles)
+		{
+			GetOrCreateVisualProfilePayload(visualProfile.Key);
+		}
 		packet.Profiles = _visualProfiles;
+		packet.RawProfiles = _rawVisualProfilePayloads;
 		SendData(ref packet, DeliveryMethod.ReliableOrdered);
 		ClientConnected clientConnected = ClientConnected.FromValue(profile.Info.MainProfileNickname);
 		if (!FikaBackendUtils.IsHeadless)
@@ -877,6 +904,37 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 			{
 				(observedPlayer.InventoryController?.TryCast<ObservedInventoryController>())?.SetNewID(packet.MongoId);
 			}
+		}
+	}
+
+	private void OnInventoryRecoveryRequestPacketReceived(InventoryRecoveryRequestPacket packet, NetPeer peer)
+	{
+		if (peer.Player == null || packet.NetId != peer.Player.NetId)
+		{
+			FikaGlobals.LogWarning($"Rejected an inventory recovery request for net id {packet.NetId} from an unbound peer", "OnInventoryRecoveryRequestPacketReceived");
+			return;
+		}
+
+		if (_coopHandler == null || !_coopHandler.Players.TryGetValue(packet.NetId, out var value) || value?.InventoryController == null)
+		{
+			FikaGlobals.LogError($"Cannot answer an inventory recovery request for net id {packet.NetId}: player or inventory was null", "OnInventoryRecoveryRequestPacketReceived");
+			return;
+		}
+
+		try
+		{
+			InventoryRecoveryPacket response = new()
+			{
+				NetId = packet.NetId,
+				RequestId = packet.RequestId,
+				Descriptor = new InventoryDescriptor(value.InventoryController.Inventory, FikaGlobals.SearchControllerSerializer)
+			};
+			SendDataToPeer(ref response, DeliveryMethod.ReliableOrdered, peer);
+			FikaGlobals.LogWarning($"Sent an authoritative inventory recovery snapshot for net id {packet.NetId} (request {packet.RequestId})", "OnInventoryRecoveryRequestPacketReceived");
+		}
+		catch (System.Exception exception)
+		{
+			FikaGlobals.LogError($"Could not build the inventory recovery snapshot for net id {packet.NetId}: {exception}", "OnInventoryRecoveryRequestPacketReceived");
 		}
 	}
 
@@ -1124,7 +1182,19 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 		{
 			if (packet.SubPacket is CharacterSyncAckPacket characterSyncAckPacket)
 			{
-				NoteCharacterSyncAck(peer, characterSyncAckPacket.Version);
+				if (_lastCharacterSyncVersion != 0 &&
+					characterSyncAckPacket.Version == _lastCharacterSyncVersion &&
+					characterSyncAckPacket.Fingerprint == _lastCharacterSyncFingerprint)
+				{
+					NoteCharacterSyncAck(peer, characterSyncAckPacket.Version);
+				}
+				else
+				{
+					FikaGlobals.LogWarning($"[CharSync] rejected roster confirmation from peer {peer?.Id}: " +
+						$"version={characterSyncAckPacket.Version}/{_lastCharacterSyncVersion} " +
+						$"fingerprint={characterSyncAckPacket.Fingerprint:X16}/{_lastCharacterSyncFingerprint:X16} " +
+						"(client may still be assembling the table)", "OnCharacterSyncAckReceived");
+				}
 			}
 			return;
 		}
@@ -1136,6 +1206,11 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 		packet.Execute();
 		if (packet.Type == EGenericSubPacketType.SendCharacter)
 		{
+			// 该玩家重新宣告了角色，旧 profile 的缓存可能已过期；下一次主机广播时按新内容重建。
+			if (packet.SubPacket is SendCharacterPacket characterPacket)
+			{
+				_rawCharacterProfilePayloads.Remove(characterPacket.NetId);
+			}
 			SendGenericPacketToPeer(EGenericSubPacketType.CharacterAck, CharacterAckPacket.FromValue(value), peer);
 			NetDataWriter netDataWriter = new NetDataWriter();
 			netDataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
@@ -1293,34 +1368,25 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 						bepInExInfoLogInterpolatedStringHandler.AppendFormatted(FikaExfilManager.DescribePaymentItems(transferExfiltrationPaymentOperationDescriptor));
 					}
 					logger2.LogInfo(bepInExInfoLogInterpolatedStringHandler);
-					string text;
 					if (exfiltrationPoint == null)
 					{
-						text = "There is no exfiltration point named '" + transferExfiltrationPaymentOperationDescriptor.PointName + "'.";
-					}
-					else
-					{
-						text = (FikaExfilManager.HasPlayerPaid(exfiltrationPoint, value) ? ("Player already paid for '" + transferExfiltrationPaymentOperationDescriptor.PointName + "'.") : null);
-					}
-					if (text != null)
-					{
-						ManualLogSource logger3 = _logger;
-						BepInExWarningLogInterpolatedStringHandler bepInExWarningLogInterpolatedStringHandler = new BepInExWarningLogInterpolatedStringHandler(48, 3, out isEnabled);
-						if (isEnabled)
-						{
-							bepInExWarningLogInterpolatedStringHandler.AppendLiteral("[CarExtract] rejected the payment from ");
-							bepInExWarningLogInterpolatedStringHandler.AppendFormatted(value.ProfileId);
-							bepInExWarningLogInterpolatedStringHandler.AppendLiteral(" for ");
-							bepInExWarningLogInterpolatedStringHandler.AppendLiteral("'");
-							bepInExWarningLogInterpolatedStringHandler.AppendFormatted(transferExfiltrationPaymentOperationDescriptor.PointName);
-							bepInExWarningLogInterpolatedStringHandler.AppendLiteral("': ");
-							bepInExWarningLogInterpolatedStringHandler.AppendFormatted(text);
-						}
-						logger3.LogWarning(bepInExWarningLogInterpolatedStringHandler);
+						string text = "There is no exfiltration point named '" + transferExfiltrationPaymentOperationDescriptor.PointName + "'.";
+						FikaGlobals.LogWarning("[CarExtract] rejected the payment from " + value.ProfileId + " for '" + transferExfiltrationPaymentOperationDescriptor.PointName + "': " + text, "OnInventoryPacketReceived");
 						SendGenericPacketToPeer(EGenericSubPacketType.OperationCallback, OperationCallbackPacket.FromValue(packet.NetId, packet.CallbackId, EOperationStatus.Failed, text), peer);
 						SendInventoryResyncToPeer(packet.NetId, packet.CallbackId, peer);
 						ResyncInventoryIdPacket packet2 = CreateResyncInventoryIdPacket(value.NetId);
 						SendDataToPeer(ref packet2, DeliveryMethod.ReliableOrdered, peer);
+						return;
+					}
+					if (FikaExfilManager.HasPlayerPaid(exfiltrationPoint, value))
+					{
+						// 主机已经通过“付费撤离：主机付款全队共享”把这个客机排进队，
+						// 或者这个客机自己已经付过。重复的付款请求不能再执行一次（会重复扣钱），
+						// 也不能回 Failed 触发整包物品重同步（客机会卡在交互被锁的状态）。
+						// 直接回 Succeeded，客机的 ConfirmCarExtractPayment 会确认本地点位。
+						FikaGlobals.LogInfo("[CarExtract] payment from " + value.ProfileId + " for '" + transferExfiltrationPaymentOperationDescriptor.PointName +
+							"' is already covered; confirming without charging again", "OnInventoryPacketReceived");
+						SendGenericPacketToPeer(EGenericSubPacketType.OperationCallback, OperationCallbackPacket.FromValue(packet.NetId, packet.CallbackId, EOperationStatus.Succeeded), peer);
 						return;
 					}
 				}
@@ -1521,7 +1587,8 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 			NatPunchEnabled = true,
 			IPv6Enabled = FikaPlugin.Instance.Settings.UseIPv6.Value,
 			ChannelsCount = 2,
-			UseNativeSockets = NativeSocket.IsSupported
+			UseNativeSockets = NativeSocket.IsSupported,
+			MaxEventsPerPoll = FikaPlugin.Instance.Settings.NetPollBudget.Value
 		};
 		AllowVOIP = FikaPlugin.Instance.Settings.AllowVOIP.Value;
 		_packetProcessor = new NetPacketProcessor();
@@ -1545,12 +1612,18 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 		MaxMTU = NetConstants.PossibleMtu[0] - 1;
 		TimeSinceLastPeerDisconnected = System.DateTime.Now.AddDays(1.0);
 		_visualProfiles = new System.Collections.Generic.Dictionary<Profile, bool>();
+		_rawVisualProfilePayloads.Clear();
+		_rawCharacterProfilePayloads.Clear();
 		if (!FikaBackendUtils.IsHeadless)
 		{
 			Profile liteProfile = FikaGlobals.GetLiteProfile(FikaBackendUtils.IsScav);
 			if (liteProfile != null)
 			{
-				_visualProfiles.Add(liteProfile, value: true);
+				Profile lobbyProfile = FikaGlobals.GetLobbyProfile(liteProfile);
+				if (lobbyProfile != null)
+				{
+					_visualProfiles.Add(lobbyProfile, value: true);
+				}
 			}
 			else
 			{
@@ -1804,9 +1877,11 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 		RegisterPacket<WorldLootPacket, NetPeer>(OnWorldLootPacketReceived);
 		RegisterPacket<BTRInteractionPacket, NetPeer>(OnBTRInteractionPacketReceived);
 		RegisterPacket<ResyncInventoryIdPacket, NetPeer>(OnResyncInventoryIdPacketReceived);
+		RegisterPacket<InventoryRecoveryRequestPacket, NetPeer>(OnInventoryRecoveryRequestPacketReceived);
 		RegisterPacket<SyncTransitControllersPacket, NetPeer>(OnSyncTransitControllersPacketReceived);
 		TransitZonePresence.RegisterOnServer(this);
 		FlareExfilActivationPacket.RegisterOnServer(this);
+		FikaBotEventRelay.RegisterOnServer(this);
 		RegisterPacket<TransitInteractPacket, NetPeer>(OnTransitInteractPacketReceived);
 		RegisterPacket<BotStatePacket, NetPeer>(OnBotStatePacketReceived);
 		RegisterPacket<LoadingProfilePacket, NetPeer>(OnLoadingProfilePacketReceived);
@@ -1973,19 +2048,26 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 			UnityEngine.Object.Destroy((UnityEngine.Object)(object)_raidAdminUIScript);
 		}
 		BotInventoryOperationHandlerPool.Clear();
+		_rawVisualProfilePayloads.Clear();
+		_rawCharacterProfilePayloads.Clear();
 		FikaEventDispatcher.DispatchEvent(new FikaNetworkManagerDestroyedEvent(this));
 	}
 
 	public void SendData<T>(ref T packet, DeliveryMethod deliveryMethod, bool broadcast = false) where T : INetSerializable
 	{
+		if (_netServer == null || _netServer.ConnectedPeersCount == 0)
+		{
+			return;
+		}
 		_dataWriter.Reset();
 		_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 		_packetProcessor.WriteNetSerializable(_dataWriter, ref packet);
-		_netServer.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod);
+		_netServer.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod, FikaChannels.For(ref packet));
 	}
 
 	public void SendGenericPacket(EGenericSubPacketType type, IPoolSubPacket subpacket, bool broadcast = false, NetPeer peerToIgnore = null)
 	{
+		RememberCharacterSyncTable(type, subpacket);
 		GenericPacket packet = _genericPacket;
 		packet.Type = type;
 		packet.SubPacket = subpacket;
@@ -1994,10 +2076,20 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 
 	public void SendGenericPacketToPeer(EGenericSubPacketType type, IPoolSubPacket subpacket, NetPeer peer)
 	{
+		RememberCharacterSyncTable(type, subpacket);
 		GenericPacket packet = _genericPacket;
 		packet.Type = type;
 		packet.SubPacket = subpacket;
 		SendNetReusableToPeer(ref packet, DeliveryMethod.ReliableOrdered, peer);
+	}
+
+	private void RememberCharacterSyncTable(EGenericSubPacketType type, IPoolSubPacket subpacket)
+	{
+		if (type == EGenericSubPacketType.CharacterSync && subpacket is CharacterSyncPacket table)
+		{
+			_lastCharacterSyncVersion = table.Version;
+			_lastCharacterSyncFingerprint = table.Fingerprint;
+		}
 	}
 
 	internal byte[] CreateInventoryRelayPayload(InventoryPacket inventoryPacket)
@@ -2018,7 +2110,7 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 	{
 		if (payload != null)
 		{
-			_netServer.SendToAll(payload, DeliveryMethod.ReliableOrdered, source);
+			_netServer.SendToAll(payload.AsSpan(), DeliveryMethod.ReliableOrdered, source, FikaChannels.Control);
 		}
 	}
 
@@ -2026,10 +2118,15 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 	{
 		try
 		{
+			if (_netServer == null || _netServer.ConnectedPeersCount == 0)
+			{
+				return;
+			}
 			_dataWriter.Reset();
 			_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 			_packetProcessor.WriteNetReusable(_dataWriter, ref packet);
-			_netServer.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod, peerToIgnore);
+			byte channel = packet is GenericPacket genericPacket ? FikaChannels.ForGeneric(genericPacket.Type) : (byte)0;
+			_netServer.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod, peerToIgnore, channel);
 		}
 		finally
 		{
@@ -2044,7 +2141,8 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 			_dataWriter.Reset();
 			_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 			_packetProcessor.WriteNetReusable(_dataWriter, ref packet);
-			peer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod);
+			byte channel = packet is GenericPacket genericPacket ? FikaChannels.ForGeneric(genericPacket.Type) : (byte)0;
+			peer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod, channel);
 		}
 		finally
 		{
@@ -2054,10 +2152,14 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 
 	public void SendData<T>(ref T packet, DeliveryMethod deliveryMethod, NetPeer peerToIgnore) where T : INetSerializable
 	{
+		if (_netServer == null || _netServer.ConnectedPeersCount == 0)
+		{
+			return;
+		}
 		_dataWriter.Reset();
 		_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 		_packetProcessor.WriteNetSerializable(_dataWriter, ref packet);
-		_netServer.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod, peerToIgnore);
+		_netServer.SendToAll(_dataWriter.AsReadOnlySpan(), deliveryMethod, peerToIgnore, FikaChannels.For(ref packet));
 	}
 
 	public void SendPlayerState(ref PlayerStateData packet)
@@ -2083,7 +2185,7 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 		_dataWriter.Reset();
 		_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 		_packetProcessor.WriteNetSerializable(_dataWriter, ref packet);
-		peer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod);
+		peer.Send(_dataWriter.AsReadOnlySpan(), deliveryMethod, FikaChannels.For(ref packet));
 	}
 
 	internal ResyncInventoryIdPacket CreateResyncInventoryIdPacket(int netId)
@@ -2159,6 +2261,11 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 
 	public void SendReusableToAll<T>(T packet, DeliveryMethod deliveryMethod, NetPeer peerToExlude = null) where T : class, IReusable, new()
 	{
+		if (_netServer == null || _netServer.ConnectedPeersCount == 0)
+		{
+			packet.Flush();
+			return;
+		}
 		_dataWriter.Reset();
 		_dataWriter.PutEnum(NetworkUtils.EPacketType.Serializable);
 		_packetProcessor.Write(_dataWriter, packet);
@@ -2188,6 +2295,10 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 
 	public void SendBTRPacket(ref ShapshotBTRMessage data)
 	{
+		if (_netServer == null || _netServer.ConnectedPeersCount == 0)
+		{
+			return;
+		}
 		_dataWriter.Reset();
 		_dataWriter.PutEnum(NetworkUtils.EPacketType.BTR);
 		_dataWriter.PutUnmanaged(data);
@@ -2768,6 +2879,55 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 		_rawCharacterPayloads.Clear();
 	}
 
+	private RawProfilePayload GetOrCreateVisualProfilePayload(Profile profile)
+	{
+		if (profile == null)
+		{
+			return null;
+		}
+		if (_rawVisualProfilePayloads.TryGetValue(profile, out RawProfilePayload raw) && raw != null)
+		{
+			return raw;
+		}
+		raw = FikaSerializationExtensions.CreateRawProfilePayload(profile);
+		if (raw != null)
+		{
+			_rawVisualProfilePayloads[profile] = raw;
+		}
+		return raw;
+	}
+
+	private RawProfilePayload GetOrCreateCharacterProfilePayload(int netId, Profile profile, MongoID controllerId, ushort firstOperationId)
+	{
+		if (profile == null)
+		{
+			return null;
+		}
+		bool cacheAllowed = !IsRaidStarted();
+		if (cacheAllowed && _rawCharacterProfilePayloads.TryGetValue(netId, out CachedCharacterProfilePayload cached) && cached != null && Il2CppSystem.Object.ReferenceEquals(cached.Profile, profile) && object.Equals(cached.ControllerId, controllerId) && cached.FirstOperationId == firstOperationId)
+		{
+			return cached.Raw;
+		}
+		RawProfilePayload raw = FikaSerializationExtensions.CreateRawProfilePayload(profile);
+		if (cacheAllowed && raw != null)
+		{
+			_rawCharacterProfilePayloads[netId] = new CachedCharacterProfilePayload
+			{
+				Profile = profile,
+				ControllerId = controllerId,
+				FirstOperationId = firstOperationId,
+				Raw = raw
+			};
+		}
+		return raw;
+	}
+
+	private static bool IsRaidStarted()
+	{
+		IFikaGame game = FikaSingleton<IFikaGame>.Instance;
+		return game != null && game.GameController != null && game.GameController.RaidStarted;
+	}
+
 	internal void NoteCharacterSyncAck(NetPeer peer, ushort version)
 	{
 		if (peer != null)
@@ -2780,7 +2940,12 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 	{
 		string result = "acks=" + _characterSyncAcks.Count + " hostReady=" + HostReady + " raidInitialized=" + RaidInitialized + " locationReceived=" + LocationReceived + " readyClients=" + ReadyClients;
 		_characterSyncAcks.Clear();
+		_lastCharacterSyncVersion = 0;
+		_lastCharacterSyncFingerprint = 0;
+		CharacterSyncConfirmationActive = false;
 		_rawCharacterPayloads.Clear();
+		_rawVisualProfilePayloads.Clear();
+		_rawCharacterProfilePayloads.Clear();
 		HostReady = false;
 		RaidInitialized = false;
 		ResetReadyClients();
@@ -2813,10 +2978,43 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 		}
 	}
 
+	internal System.Collections.Generic.List<NetPeer> GetPeersNotSyncedToCurrent(out ushort current)
+	{
+		current = CharacterSyncVersion.Current;
+		System.Collections.Generic.List<NetPeer> peers = new();
+		try
+		{
+			if (_netServer == null)
+			{
+				return peers;
+			}
+			foreach (NetPeer item in _netServer)
+			{
+				if (item == null || item.ConnectionState != ConnectionState.Connected)
+				{
+					continue;
+				}
+				if (!_characterSyncAcks.TryGetValue(item, out ushort acked) || acked < current)
+				{
+					peers.Add(item);
+				}
+			}
+		}
+		catch (System.Exception)
+		{
+		}
+		return peers;
+	}
+
 	internal int BroadcastAllCharacters(string reason)
 	{
+		return BroadcastAllCharacters(reason, null);
+	}
+
+	internal int BroadcastAllCharacters(string reason, System.Collections.Generic.List<NetPeer> onlyPeers)
+	{
 		CoopHandler coopHandler = CoopHandler;
-		if (coopHandler?.Players == null)
+		if (coopHandler?.Players == null || (onlyPeers != null && onlyPeers.Count == 0))
 		{
 			return 0;
 		}
@@ -2830,44 +3028,75 @@ public sealed class FikaServer : MonoBehaviour, INetEventListener, INatPunchList
 				{
 					continue;
 				}
-				SendCharacterPacket sendCharacterPacket = SendCharacterPacket.FromValue(new PlayerInfoPacket
+				if (onlyPeers == null)
 				{
-					Profile = value.Profile,
-					ControllerId = value.InventoryController.CurrentId,
-					FirstOperationId = value.InventoryController.NextOperationId
-				}, value.HealthController.IsAlive, value.IsAI, value.Transform.position, value.NetId, value.CaptureRevivalState());
-				if (value.ActiveHealthController != null)
-				{
-					sendCharacterPacket.PlayerInfoPacket.HealthByteArray = value.ActiveHealthController.SerializeState();
+					SendCharacterPacket sendCharacterPacket = CreateCharacterPacket(value);
+					SendGenericPacket(EGenericSubPacketType.SendCharacter, sendCharacterPacket);
+					num++;
+					continue;
 				}
-				else
+				foreach (NetPeer peer in onlyPeers)
 				{
-					ObservedPlayer observedPlayer = value.TryCast<ObservedPlayer>();
-					if ((object)observedPlayer != null)
+					if (peer == null || peer.ConnectionState != ConnectionState.Connected)
 					{
-						sendCharacterPacket.PlayerInfoPacket.HealthByteArray = observedPlayer.NetworkHealthController.Store().SerializeHealthInfo();
+						continue;
 					}
-					else
+					try
 					{
-						sendCharacterPacket.PlayerInfoPacket.HealthByteArray = value.Profile.Health.SerializeHealthInfo();
+						SendCharacterPacket sendCharacterPacket = CreateCharacterPacket(value);
+						SendGenericPacketToPeer(EGenericSubPacketType.SendCharacter, sendCharacterPacket, peer);
+						num++;
+					}
+					catch (System.Exception ex)
+					{
+						FikaGlobals.LogWarning($"[CharSync] could not send character {player.Key} to peer {peer.Id}: {ex.GetType().Name}: {ex.Message}", "BroadcastAllCharacters");
 					}
 				}
-				if (value.HandsController != null)
-				{
-					sendCharacterPacket.PlayerInfoPacket.ControllerType = HandsControllerTypeConvert.FromController(value.HandsController);
-					sendCharacterPacket.PlayerInfoPacket.ItemId = value.HandsController.Item?.Id;
-					sendCharacterPacket.PlayerInfoPacket.IsStationary = value.MovementContext.IsStationaryWeaponInHands;
-				}
-				SendGenericPacket(EGenericSubPacketType.SendCharacter, sendCharacterPacket);
-				num++;
 			}
 			catch (System.Exception ex)
 			{
 				FikaGlobals.LogWarning($"[CharSync] could not broadcast character {player.Key}: {ex.GetType().Name}: {ex.Message}", "BroadcastAllCharacters");
 			}
 		}
-		FikaGlobals.LogInfo($"[CharSync] host pushed {num} character(s) to everyone - {reason}", "BroadcastAllCharacters");
+		string target = onlyPeers == null ? "everyone" : onlyPeers.Count + " unsynced peer(s)";
+		FikaGlobals.LogInfo($"[CharSync] host pushed {num} character packet(s) to {target} - {reason}", "BroadcastAllCharacters");
 		return num;
+	}
+
+	private SendCharacterPacket CreateCharacterPacket(FikaPlayer value)
+	{
+		MongoID controllerId = value.InventoryController.CurrentId;
+		ushort firstOperationId = value.InventoryController.NextOperationId;
+		SendCharacterPacket sendCharacterPacket = SendCharacterPacket.FromValue(new PlayerInfoPacket
+		{
+			Profile = value.Profile,
+			RawProfile = GetOrCreateCharacterProfilePayload(value.NetId, value.Profile, controllerId, firstOperationId),
+			ControllerId = controllerId,
+			FirstOperationId = firstOperationId
+		}, value.HealthController.IsAlive, value.IsAI, value.Transform.position, value.NetId, value.CaptureRevivalState());
+		if (value.ActiveHealthController != null)
+		{
+			sendCharacterPacket.PlayerInfoPacket.HealthByteArray = value.ActiveHealthController.SerializeState();
+		}
+		else
+		{
+			ObservedPlayer observedPlayer = value.TryCast<ObservedPlayer>();
+			if ((object)observedPlayer != null)
+			{
+				sendCharacterPacket.PlayerInfoPacket.HealthByteArray = observedPlayer.NetworkHealthController.Store().SerializeHealthInfo();
+			}
+			else
+			{
+				sendCharacterPacket.PlayerInfoPacket.HealthByteArray = value.Profile.Health.SerializeHealthInfo();
+			}
+		}
+		if (value.HandsController != null)
+		{
+			sendCharacterPacket.PlayerInfoPacket.ControllerType = HandsControllerTypeConvert.FromController(value.HandsController);
+			sendCharacterPacket.PlayerInfoPacket.ItemId = value.HandsController.Item?.Id;
+			sendCharacterPacket.PlayerInfoPacket.IsStationary = value.MovementContext.IsStationaryWeaponInHands;
+		}
+		return sendCharacterPacket;
 	}
 
 	private async Task NatIntroduceTask(string natPunchServerIP, int natPunchServerPort, string token, System.Threading.CancellationToken ct = default(System.Threading.CancellationToken))

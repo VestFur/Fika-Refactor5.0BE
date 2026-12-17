@@ -1,11 +1,17 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using EFT;
+using Fika.Core.Networking.Packets.Generic.SubPackets;
 
 namespace Fika.Core.Networking.Packets.Backend;
 
 public sealed class LoadingProfilePacket : INetSerializable
 {
     public Dictionary<Profile, bool> Profiles;
+
+    /// <summary>
+    /// 主机侧缓存的可复用原始字节，不参与线格式；缺失时回退到 PutProfile。
+    /// </summary>
+    public Dictionary<Profile, RawProfilePayload> RawProfiles;
 
     public void Deserialize(NetDataReader reader)
     {
@@ -32,7 +38,14 @@ public sealed class LoadingProfilePacket : INetSerializable
             {
                 foreach (var kvp in Profiles)
                 {
-                    writer.PutProfile(kvp.Key);
+                    if (RawProfiles != null && RawProfiles.TryGetValue(kvp.Key, out var raw) && raw != null && raw.Compressed != null)
+                    {
+                        raw.WriteTo(writer);
+                    }
+                    else
+                    {
+                        writer.PutProfile(kvp.Key);
+                    }
                     writer.Put(kvp.Value);
                 }
             }

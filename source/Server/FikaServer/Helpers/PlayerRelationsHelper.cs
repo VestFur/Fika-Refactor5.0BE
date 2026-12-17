@@ -1,4 +1,4 @@
-﻿using FikaServer.Models.Fika.WebSocket;
+using FikaServer.Models.Fika.WebSocket;
 using FikaServer.Services.Cache;
 using SPTarkov.Common.Models.Logging;
 using SPTarkov.DI.Annotations;
@@ -22,16 +22,12 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
     public List<string> GetFriendsList(MongoId profileId)
     {
         // 调用方可能在遍历返回的列表时剔除过期好友。
-        return [.. playerRelationsService.GetStoredValue(profileId).Friends];
+        return playerRelationsService.GetFriendsSnapshot(profileId);
     }
 
     public void RemoveInvalidFriend(MongoId profileId, string invalidId)
     {
-        var relations = playerRelationsService.GetStoredValue(profileId);
-        if (relations.Friends.Remove(invalidId))
-        {
-            playerRelationsService.SaveProfileRelations();
-        }
+        playerRelationsService.RemoveFriendValue(profileId, invalidId);
     }
 
     /// <summary>
@@ -42,9 +38,8 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
     /// <exception cref="NotImplementedException"></exception>
     public void RemoveFriend(MongoId fromProfileId, MongoId toProfileId)
     {
-        var fromRelations = playerRelationsService.GetStoredValue(fromProfileId);
-
-        var removedFrom = fromRelations.Friends.Remove(toProfileId);
+        var (removedFrom, removedTo, targetExists) =
+            playerRelationsService.RemoveFriend(fromProfileId, toProfileId);
         if (!removedFrom)
         {
             logger.Warning($"{fromProfileId} tried to remove {toProfileId} from their friend list unsuccessfully");
@@ -52,16 +47,9 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
 
         // 另一个档案可能已被删除。从调用方移除过期好友
         // 不得为该档案创建幽灵记录。
-        var removedTo = playerRelationsService.TryGetStoredValue(toProfileId, out var toRelations) &&
-            toRelations!.Friends.Remove(fromProfileId);
-        if (toRelations != null && !removedTo)
+        if (targetExists && !removedTo)
         {
             logger.Warning($"{toProfileId} tried to remove {fromProfileId} from their friend list unsuccessfully");
-        }
-
-        if (removedFrom || removedTo)
-        {
-            playerRelationsService.SaveProfileRelations();
         }
 
         if (saveServer.GetProfiles().TryGetValue(fromProfileId, out var profile) &&
@@ -83,7 +71,7 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
     /// <returns>屏蔽列表</returns>
     public List<string> GetIgnoreList(MongoId profileId)
     {
-        return [.. playerRelationsService.GetStoredValue(profileId).Ignore];
+        return playerRelationsService.GetIgnoreSnapshot(profileId);
     }
 
     /// <summary>
@@ -94,8 +82,7 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
     /// <exception cref="NotImplementedException"></exception>
     public List<string> GetInIgnoreList(MongoId profileId)
     {
-        return [.. playerRelationsService.Keys
-            .Where(x => playerRelationsService.GetStoredValue(x).Ignore.Contains(profileId))];
+        return playerRelationsService.GetIgnoredBy(profileId);
     }
 
     public bool RemoveFriendRequest(MongoId from, MongoId to, ERemoveFriendReason reason)
@@ -106,8 +93,7 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
             return false;
         }
 
-        friendRequestsService.DeleteFriendRequest(response!)
-            .GetAwaiter().GetResult();
+        friendRequestsService.RemoveFriendRequest(response!);
 
         switch (reason)
         {
@@ -156,32 +142,16 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
     /// <param name="to"></param>
     public void AddFriend(MongoId from, MongoId to)
     {
-        var fromRelations = playerRelationsService.GetStoredValue(from);
-        if (!fromRelations.Friends.Contains(to))
-        {
-            fromRelations.Friends.Add(to);
-        }
-
-        var toRelations = playerRelationsService.GetStoredValue(to);
-        if (!toRelations.Friends.Contains(from))
-        {
-            toRelations.Friends.Add(from);
-        }
-
-        playerRelationsService.SaveProfileRelations();
+        playerRelationsService.AddFriend(from, to);
     }
 
     public void AddToIgnoreList(MongoId from, MongoId to)
     {
-        var fromRelations = playerRelationsService.GetStoredValue(from);
-        if (fromRelations.Ignore.Contains(to))
+        if (!playerRelationsService.AddIgnore(from, to))
         {
             logger.Warning($"{from} already has {to} in their ignore list");
             return;
         }
-
-        fromRelations.Ignore.Add(to);
-        playerRelationsService.SaveProfileRelations();
 
         var profile = saveServer.GetProfile(from);
         ArgumentNullException.ThrowIfNull(profile);
@@ -197,14 +167,11 @@ public class PlayerRelationsHelper(ISptLogger<PlayerRelationsHelper> logger,
 
     public void RemoveFromIgnoreList(MongoId from, MongoId to)
     {
-        var fromRelations = playerRelationsService.GetStoredValue(from);
-        if (!fromRelations.Ignore.Remove(to))
+        if (!playerRelationsService.RemoveIgnore(from, to))
         {
             logger.Warning($"{from} tried to remove {to} from their ignore list but it was unsuccesful");
             return;
         }
-
-        playerRelationsService.SaveProfileRelations();
 
         var profile = saveServer.GetProfile(from);
         ArgumentNullException.ThrowIfNull(profile);

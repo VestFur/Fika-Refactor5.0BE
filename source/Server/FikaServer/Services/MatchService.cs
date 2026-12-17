@@ -26,6 +26,15 @@ public class MatchService(ISptLogger<MatchService> logger, LocationLifecycleServ
     // 在整个服务生命周期内保留，使旧的等待者永远不会在同一个
     // headless profile 开启另一场战局时获取到不同的闸门。
     private readonly ConcurrentDictionary<MongoId, SemaphoreSlim> _matchGates = [];
+    // 已在后台收尾的战局登记在这里，用于让并发调用复用同一次
+    // 收尾（不重复结算/删除），并让同 ID 的新建房等待旧战局完成。
+    private readonly ConcurrentDictionary<MongoId, MatchEndCompletion> _matchEndCompletions = [];
+
+    private sealed class MatchEndCompletion(FikaMatch match)
+    {
+        public FikaMatch Match { get; } = match;
+        public TaskCompletionSource<bool> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
 
     /// <summary>
     /// 为指定战局添加超时时间间隔
@@ -279,6 +288,14 @@ public class MatchService(ISptLogger<MatchService> logger, LocationLifecycleServ
         FikaServer.Models.Fika.Headless.HeadlessClientInfo? lockedHeadlessOwner = null;
         try
         {
+            // 同 ID 的上一场战局可能正由 /fika/raid/leave 在后台收尾。
+            // 先等它完成，保持与原先持有 matchGate 做完收尾相同的顺序
+            // （尤其避免旧收尾的 headless 重置与新预留交叠）。
+            if (_matchEndCompletions.TryGetValue(data.ServerId, out var activeEnd))
+            {
+                await activeEnd.Completion.Task;
+            }
+
             // 把房间绑定到创建它的确切 headless 连接/预留上。
             // 一个替换用的 socket 可能在本房间的战局结束回调仍在
             // 排空时变为 READY。
@@ -326,8 +343,20 @@ public class MatchService(ISptLogger<MatchService> logger, LocationLifecycleServ
                     logger.Warning($"Ignoring stale or duplicate headless raid create for {data.ServerId}");
                     return false;
                 }
-                await EndMatchCore(data.ServerId, previousMatch, EFikaMatchEndSessionMessage.HostShutdown,
-                    resetHeadless: false);
+                // 上一场战局可能已由 /fika/raid/leave 关闭准入并在后台收尾。
+                // 等它完成再创建；否则旧保险快照仍占用同一 match id 时，
+                // 新战局注册主机玩家会被 IsEnding 拒绝。
+                if (_matchEndCompletions.TryGetValue(data.ServerId, out var previousEnd) &&
+                    ReferenceEquals(previousEnd.Match, previousMatch))
+                {
+                    await previousEnd.Completion.Task;
+                }
+
+                if (Matches.TryGetValue(data.ServerId, out previousMatch))
+                {
+                    await EndMatchCore(data.ServerId, previousMatch, EFikaMatchEndSessionMessage.HostShutdown,
+                        resetHeadless: false);
+                }
             }
 
             var locationData = locationLifecycleService.GenerateLocationAndLoot(sessionId, data.Settings!.Location!);
@@ -409,25 +438,15 @@ public class MatchService(ISptLogger<MatchService> logger, LocationLifecycleServ
 
     private async ValueTask DeleteMatch(MongoId matchId, FikaMatch expectedMatch)
     {
-        var matchGate = _matchGates.GetOrAdd(matchId, _ => new SemaphoreSlim(1, 1));
-        await matchGate.WaitAsync();
-        try
+        var completion = await StartEndMatch(matchId, EFikaMatchEndSessionMessage.HostShutdown, expectedMatch,
+            resetHeadless: false);
+        if (completion is not null)
         {
-            if (Matches.TryGetValue(matchId, out var match) && ReferenceEquals(match, expectedMatch))
-            {
-                lock (match) match.IsEnding = true;
-                await WaitForLocalRaidStartsAsync(matchId, match);
-                try { await insuranceService.OnMatchEndAsync(matchId); }
-                finally { await DeleteMatchCore(matchId, match); }
-            }
-        }
-        finally
-        {
-            matchGate.Release();
+            await completion;
         }
     }
 
-    private async ValueTask DeleteMatchCore(MongoId matchId, FikaMatch expectedMatch)
+    private ValueTask DeleteMatchCore(MongoId matchId, FikaMatch expectedMatch)
     {
         // 对该战局的变更会锁定同一个对象，并校验它仍是当前对象。
         // 在锁内移除可防止迟到的加入在本场战局结束后
@@ -445,8 +464,11 @@ public class MatchService(ISptLogger<MatchService> logger, LocationLifecycleServ
             var requesterName = headlessHelper.GetRequesterUsername(matchId)
                 ?? expectedMatch.HostUsername;
 
-            await webhookService.SendWebhookMessage($"{requesterName}'s raid has ended.");
+            // webhook 是外部 I/O，不能拖住删除战局的路径。
+            webhookService.QueueWebhookMessage($"{requesterName}'s raid has ended.");
         }
+
+        return ValueTask.CompletedTask;
     }
 
     /// <summary>
@@ -460,20 +482,104 @@ public class MatchService(ISptLogger<MatchService> logger, LocationLifecycleServ
         return expectedMatch is null ? ValueTask.CompletedTask : EndMatch(matchId, reason, expectedMatch);
     }
 
+    /// <summary>
+    /// 立即关闭准入（IsEnding），随后在后台完成等保险结算、保存与删除。
+    /// 供 /fika/raid/leave 使用：返回时新请求已被拒绝，不等待外部 I/O。
+    /// </summary>
+    public void BeginEndMatch(MongoId matchId, EFikaMatchEndSessionMessage reason)
+    {
+        var expectedMatch = GetMatch(matchId);
+        if (expectedMatch is null) return;
+
+        // 不等待可能被其他 I/O 持有的 matchGate，先同步关闭准入；
+        // 后台任务随后在闸门内登记收尾，避免重复执行。
+        lock (expectedMatch) expectedMatch.IsEnding = true;
+
+        _ = EndMatchInBackgroundAsync(matchId, reason, expectedMatch, resetHeadless: true);
+    }
+
+    private async Task EndMatchInBackgroundAsync(MongoId matchId, EFikaMatchEndSessionMessage reason,
+        FikaMatch expectedMatch, bool resetHeadless)
+    {
+        try
+        {
+            var completion = await StartEndMatch(matchId, reason, expectedMatch, resetHeadless);
+            if (completion is not null)
+            {
+                await completion;
+            }
+        }
+        catch (Exception exception)
+        {
+            // 后台收尾没有 HTTP 调用方等待，异常必须在这里观察并记录。
+            logger.Error($"Failed to finish ending match {matchId}", exception);
+        }
+    }
+
     private async ValueTask EndMatch(MongoId matchId, EFikaMatchEndSessionMessage reason, FikaMatch expectedMatch)
+    {
+        var completion = await StartEndMatch(matchId, reason, expectedMatch, resetHeadless: true);
+        if (completion is not null)
+        {
+            await completion;
+        }
+    }
+
+    /// <summary>
+    /// 关闭准入、登记本次收尾，并把等待保险/保存的工作放到 matchGate
+    /// 之外完成。返回的 Task 在删除战局与 headless 重置后完成；若已有
+    /// 同一战局的收尾在运行，则返回同一个 Task 供调用方等待。
+    /// </summary>
+    private async ValueTask<Task?> StartEndMatch(MongoId matchId, EFikaMatchEndSessionMessage reason,
+        FikaMatch expectedMatch, bool resetHeadless)
     {
         var matchGate = _matchGates.GetOrAdd(matchId, _ => new SemaphoreSlim(1, 1));
         await matchGate.WaitAsync();
         try
         {
-            if (!Matches.TryGetValue(matchId, out var match) ||
-                !ReferenceEquals(match, expectedMatch)) return;
+            if (!Matches.TryGetValue(matchId, out var match) || !ReferenceEquals(match, expectedMatch))
+            {
+                return null;
+            }
 
-            await EndMatchCore(matchId, match, reason, resetHeadless: true);
+            if (_matchEndCompletions.TryGetValue(matchId, out var existing) &&
+                ReferenceEquals(existing.Match, match))
+            {
+                return existing.Completion.Task;
+            }
+
+            lock (match) match.IsEnding = true;
+            var completion = new MatchEndCompletion(match);
+            _matchEndCompletions[matchId] = completion;
+
+            // 真正的等待（StartLocalRaid 屏障、保险结算与保存）在后台进行，
+            // 期间不持有 matchGate。
+            _ = CompleteEndMatchAsync(matchId, match, reason, resetHeadless, completion);
+            return completion.Completion.Task;
         }
         finally
         {
             matchGate.Release();
+        }
+    }
+
+    private async Task CompleteEndMatchAsync(MongoId matchId, FikaMatch match,
+        EFikaMatchEndSessionMessage reason, bool resetHeadless, MatchEndCompletion completion)
+    {
+        try
+        {
+            await EndMatchCore(matchId, match, reason, resetHeadless);
+            completion.Completion.TrySetResult(true);
+        }
+        catch (Exception exception)
+        {
+            // 收尾已脱离调用方的 await，异常需在此观察并记录。
+            logger.Error($"Failed to finish ending match {matchId}", exception);
+            completion.Completion.TrySetResult(true);
+        }
+        finally
+        {
+            _matchEndCompletions.TryRemove(new KeyValuePair<MongoId, MatchEndCompletion>(matchId, completion));
         }
     }
 

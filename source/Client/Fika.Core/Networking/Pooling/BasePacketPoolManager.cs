@@ -96,6 +96,11 @@ public abstract class BasePacketPoolManager<TEnum, TType>
     /// <remarks>若该池尚未创建则什么都不做</remarks>
     public void ReturnPacket(TEnum type, TType packet)
     {
+        if (packet == null)
+        {
+            return;
+        }
+
         if (!_poolExists)
         {
 #if DEBUG

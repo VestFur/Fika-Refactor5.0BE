@@ -82,6 +82,17 @@ public class CoopHandler(nint pointer) : MonoBehaviour(pointer)
 
 	private readonly System.Collections.Generic.Dictionary<int, SpawnObject> _pendingPlayerStates = new System.Collections.Generic.Dictionary<int, SpawnObject>();
 
+	private sealed class CharacterSyncIdentity
+	{
+		internal string ProfileId;
+
+		internal MongoID ControllerId;
+
+		internal ushort FirstOperationId;
+	}
+
+	private readonly System.Collections.Generic.Dictionary<int, CharacterSyncIdentity> _characterSyncIdentities = new System.Collections.Generic.Dictionary<int, CharacterSyncIdentity>();
+
 	private System.Collections.Generic.Queue<SpawnObject> _spawnQueue;
 
 	private bool _isClient;
@@ -214,6 +225,7 @@ public class CoopHandler(nint pointer) : MonoBehaviour(pointer)
 		_logger = BepInEx.Logging.Logger.CreateLogSource("CoopHandler");
 		_spawnQueue = new System.Collections.Generic.Queue<SpawnObject>(50);
 		_queuedPlayers = new System.Collections.Generic.List<int>();
+		_characterSyncIdentities.Clear();
 		Players = new System.Collections.Generic.Dictionary<int, FikaPlayer>();
 		HumanPlayers = new System.Collections.Generic.List<FikaPlayer>();
 		ExtractedPlayers = new System.Collections.Generic.List<int>();
@@ -328,12 +340,22 @@ public class CoopHandler(nint pointer) : MonoBehaviour(pointer)
 			}
 			logger.LogWarning(bepInExWarningLogInterpolatedStringHandler);
 		}
-		FikaSingleton<IFikaNetworkManager>.Instance.SendGenericPacket(EGenericSubPacketType.CharacterSync, CharacterSyncPacket.FromValue(Players), broadcast: true);
+		bool requiresConfirmation = FikaSingleton<FikaServer>.Instantiated &&
+			FikaSingleton<FikaServer>.Instance.CharacterSyncConfirmationActive;
+		ulong fingerprint = CharacterSyncFingerprint.ComputeFromCoopHandler(this, Players.Keys, out int missingIdentity);
+		if (missingIdentity > 0)
+		{
+			FikaGlobals.LogWarning($"[CharSync] character table has {missingIdentity} entries without identity data; fingerprint includes a missing marker",
+				"SyncPlayersWithClients");
+		}
+		FikaSingleton<IFikaNetworkManager>.Instance.SendGenericPacket(EGenericSubPacketType.CharacterSync,
+			CharacterSyncPacket.FromValue(Players, requiresConfirmation, fingerprint), broadcast: true);
 	}
 
 	protected void OnDestroy()
 	{
 		_pendingPlayerStates.Clear();
+		_characterSyncIdentities.Clear();
 		Players.Clear();
 		HumanPlayers.Clear();
 	}
@@ -1145,5 +1167,69 @@ public class CoopHandler(nint pointer) : MonoBehaviour(pointer)
 				missingIds.Add(playerId);
 			}
 		}
+	}
+
+	/// <summary>
+	/// 角色同步确认用的身份字段：netId 对应的 ProfileId、ControllerId、FirstOperationId。
+	/// 已登记的玩家优先；尚未生成但已入队的角色回退到 pending 状态。
+	/// </summary>
+	internal bool TryGetCharacterSyncIdentity(int netId, out string profileId, out MongoID controllerId,
+		out ushort firstOperationId)
+	{
+		if (_characterSyncIdentities.TryGetValue(netId, out CharacterSyncIdentity recorded) &&
+			recorded != null)
+		{
+			profileId = recorded.ProfileId;
+			controllerId = recorded.ControllerId;
+			firstOperationId = recorded.FirstOperationId;
+			return true;
+		}
+
+		if (Players != null && Players.TryGetValue(netId, out FikaPlayer player) && player != null)
+		{
+			Profile profile = player.Profile;
+			InventoryController inventory = player.InventoryController;
+			if (profile != null && inventory != null)
+			{
+				RecordCharacterSyncIdentity(netId, profile, inventory.CurrentId, inventory.NextOperationId);
+				profileId = profile.ProfileId;
+				controllerId = inventory.CurrentId;
+				firstOperationId = inventory.NextOperationId;
+				return true;
+			}
+		}
+
+		if (_pendingPlayerStates.TryGetValue(netId, out SpawnObject pending) && pending?.Profile != null)
+		{
+			RecordCharacterSyncIdentity(netId, pending.Profile, pending.CurrentId, pending.FirstOperationId);
+			profileId = pending.Profile.ProfileId;
+			controllerId = pending.CurrentId;
+			firstOperationId = pending.FirstOperationId;
+			return true;
+		}
+
+		profileId = null;
+		controllerId = default;
+		firstOperationId = 0;
+		return false;
+	}
+
+	/// <summary>
+	/// 记录角色第一次交接时的身份字段。后续库存操作会推进 NextOperationId，
+	/// 但确认包应验证的始终是这次交接的身份，而不是运行中的当前值。
+	/// </summary>
+	internal void RecordCharacterSyncIdentity(int netId, Profile profile, MongoID controllerId,
+		ushort firstOperationId)
+	{
+		if (netId == 0 || profile == null || _characterSyncIdentities.ContainsKey(netId))
+		{
+			return;
+		}
+		_characterSyncIdentities.Add(netId, new CharacterSyncIdentity
+		{
+			ProfileId = profile.ProfileId,
+			ControllerId = controllerId,
+			FirstOperationId = firstOperationId
+		});
 	}
 }

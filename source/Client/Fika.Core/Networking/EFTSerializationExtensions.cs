@@ -23,6 +23,9 @@ public static class EFTSerializationExtensions
 {
     private static readonly List<string> _indexToType = NativeTypeNames();
     private const byte NullTypeId = byte.MaxValue;
+    private const long OptionalJsonFailureLogIntervalTicks = 10 * TimeSpan.TicksPerSecond;
+    private static long _nextOptionalJsonFailureLogTicks;
+    private static int _suppressedOptionalJsonFailures;
 
     private static List<string> NativeTypeNames()
     {
@@ -1629,14 +1632,14 @@ public static class EFTSerializationExtensions
         if (reader.GetBool())
         {
             var num = reader.GetInt();
-            eftinventoryClass.HideoutAreaStashes = new Il2CppSystem.Collections.Generic.Dictionary<EAreaType, ItemDescriptor>();
+            eftinventoryClass.HideoutAreaStashes = new Il2CppSystem.Collections.Generic.Dictionary<EAreaType, ItemDescriptor>(num);
             for (var i = 0; i < num; i++)
             {
                 eftinventoryClass.HideoutAreaStashes[reader.GetEnum<EAreaType>()] = reader.GetEFTItemDescriptor();
             }
         }
         var num2 = reader.GetInt();
-        eftinventoryClass.FastAccess = new Il2CppSystem.Collections.Generic.Dictionary<EBoundItem, MongoID>();
+        eftinventoryClass.FastAccess = new Il2CppSystem.Collections.Generic.Dictionary<EBoundItem, MongoID>(num2);
         for (var j = 0; j < num2; j++)
         {
             eftinventoryClass.FastAccess[reader.GetEnum<EBoundItem>()] = reader.GetMongoID();
@@ -1649,7 +1652,7 @@ public static class EFTSerializationExtensions
         }
         eftinventoryClass.CheckInventoryHash = reader.GetBool();
         var num4 = reader.GetInt();
-        eftinventoryClass.DiscardLimits = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+        eftinventoryClass.DiscardLimits = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>(num4);
         for (var l = 0; l < num4; l++)
         {
             eftinventoryClass.DiscardLimits[reader.GetMongoID()] = reader.GetInt();
@@ -2391,7 +2394,7 @@ public static class EFTSerializationExtensions
     {
         var gclass = new JsonCorpseDescriptor();
         var num = reader.GetInt();
-        gclass.Customization = new Il2CppSystem.Collections.Generic.Dictionary<int, MongoID>();
+        gclass.Customization = new Il2CppSystem.Collections.Generic.Dictionary<int, MongoID>(num);
         for (var i = 0; i < num; i++)
         {
             gclass.Customization[reader.GetInt()] = reader.GetMongoID();
@@ -2986,7 +2989,7 @@ public static class EFTSerializationExtensions
         if (reader.GetBool())
         {
             var num = reader.GetInt();
-            gclass.Customization = new Il2CppSystem.Collections.Generic.Dictionary<EBodyModelPart, MongoID>();
+            gclass.Customization = new Il2CppSystem.Collections.Generic.Dictionary<EBodyModelPart, MongoID>(num);
             for (var i = 0; i < num; i++)
             {
                 gclass.Customization[reader.GetEnum<EBodyModelPart>()] = reader.GetMongoID();
@@ -3070,7 +3073,7 @@ public static class EFTSerializationExtensions
     {
         var profileHealthClass = new Profile.HealthInfo();
         var num = reader.GetInt();
-        profileHealthClass.BodyParts = new Il2CppSystem.Collections.Generic.Dictionary<EBodyPart, Profile.HealthInfo.BodyPartInfo>();
+        profileHealthClass.BodyParts = new Il2CppSystem.Collections.Generic.Dictionary<EBodyPart, Profile.HealthInfo.BodyPartInfo>(num);
         for (var i = 0; i < num; i++)
         {
             profileHealthClass.BodyParts[reader.GetEnum<EBodyPart>()] = reader.GetEFTProfileHealthInfoBodyPartInfo();
@@ -3353,7 +3356,7 @@ public static class EFTSerializationExtensions
         completeProfileDescriptorClass.KarmaValue = reader.GetFloat();
         completeProfileDescriptorClass.Info = reader.GetPolymorph<ProfileInfoDescriptor>();
         var num = reader.GetInt();
-        completeProfileDescriptorClass.Customization = new Il2CppSystem.Collections.Generic.Dictionary<EBodyModelPart, MongoID>();
+        completeProfileDescriptorClass.Customization = new Il2CppSystem.Collections.Generic.Dictionary<EBodyModelPart, MongoID>(num);
         for (var i = 0; i < num; i++)
         {
             completeProfileDescriptorClass.Customization[reader.GetEnum<EBodyModelPart>()] = reader.GetMongoID();
@@ -3361,7 +3364,7 @@ public static class EFTSerializationExtensions
         if (reader.GetBool())
         {
             var num2 = reader.GetInt();
-            completeProfileDescriptorClass.Encyclopedia = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, bool>();
+            completeProfileDescriptorClass.Encyclopedia = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, bool>(num2);
             for (var j = 0; j < num2; j++)
             {
                 completeProfileDescriptorClass.Encyclopedia[reader.GetMongoID()] = reader.GetBool();
@@ -3381,7 +3384,7 @@ public static class EFTSerializationExtensions
         completeProfileDescriptorClass.Skills = reader.GetEFTSkillsDescriptor();
         completeProfileDescriptorClass.Notes = reader.GetEFTNotesNotesManagerNotesDescriptor();
         var num4 = reader.GetInt();
-        completeProfileDescriptorClass.TaskConditionCounters = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, TaskConditionCounterDescriptor>();
+        completeProfileDescriptorClass.TaskConditionCounters = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, TaskConditionCounterDescriptor>(num4);
         for (var l = 0; l < num4; l++)
         {
             completeProfileDescriptorClass.TaskConditionCounters[reader.GetMongoID()] = reader.GetEFTTaskConditionCounterDescriptor();
@@ -3393,19 +3396,19 @@ public static class EFTSerializationExtensions
             completeProfileDescriptorClass.QuestsData.Add(reader.GetEFTQuestsQuestStatusData());
         }
         var num6 = reader.GetInt();
-        completeProfileDescriptorClass.AchievementsData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+        completeProfileDescriptorClass.AchievementsData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>(num6);
         for (var n = 0; n < num6; n++)
         {
             completeProfileDescriptorClass.AchievementsData[reader.GetMongoID()] = reader.GetInt();
         }
         var num7 = reader.GetInt();
-        completeProfileDescriptorClass.PrestigeData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+        completeProfileDescriptorClass.PrestigeData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>(num7);
         for (var num8 = 0; num8 < num7; num8++)
         {
             completeProfileDescriptorClass.PrestigeData[reader.GetMongoID()] = reader.GetInt();
         }
         var num9 = reader.GetInt();
-        completeProfileDescriptorClass.VariableData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+        completeProfileDescriptorClass.VariableData = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>(num9);
         for (var num10 = 0; num10 < num9; num10++)
         {
             completeProfileDescriptorClass.VariableData[reader.GetMongoID()] = reader.GetInt();
@@ -3439,15 +3442,63 @@ public static class EFTSerializationExtensions
 
     private static void PutOptionalNativeJson<T>(NetDataWriter writer, T value) where T : Il2CppObjectBase
     {
-        writer.Put(value != null);
-        if (value != null) writer.PutLargeString(FikaJson.Serialize(value));
+        if (value == null)
+        {
+            writer.Put(false);
+            return;
+        }
+        string json;
+        try
+        {
+            json = FikaJson.Serialize(value);
+        }
+        catch (Exception exception)
+        {
+            // 可选字段序列化失败时按“字段缺席”写出，保持线格式对齐，避免整包发送被打断。
+            LogOptionalNativeJsonFailure("serialize", typeof(T), exception);
+            writer.Put(false);
+            return;
+        }
+        writer.Put(true);
+        writer.PutLargeString(json);
     }
 
     private static T GetOptionalNativeJson<T>(NetDataReader reader) where T : Il2CppObjectBase
     {
         if (!reader.GetBool()) return null;
         var json = reader.GetLargeString();
-        return string.IsNullOrEmpty(json) ? null : FikaJson.Deserialize<T>(json);
+        if (string.IsNullOrEmpty(json)) return null;
+        try
+        {
+            return FikaJson.Deserialize<T>(json);
+        }
+        catch (Exception exception)
+        {
+            LogOptionalNativeJsonFailure("deserialize", typeof(T), exception);
+            return null;
+        }
+    }
+
+    private static void LogOptionalNativeJsonFailure(string action, Type type, Exception exception)
+    {
+        long now = DateTime.UtcNow.Ticks;
+        if (now < _nextOptionalJsonFailureLogTicks)
+        {
+            _suppressedOptionalJsonFailures++;
+            return;
+        }
+        string suppressed = _suppressedOptionalJsonFailures > 0
+            ? $" (suppressed {_suppressedOptionalJsonFailures} earlier failure(s))"
+            : string.Empty;
+        _suppressedOptionalJsonFailures = 0;
+        _nextOptionalJsonFailureLogTicks = now + OptionalJsonFailureLogIntervalTicks;
+        try
+        {
+            FikaGlobals.LogWarning($"[ProfileJson] {action} failed for {type?.Name}: {exception.GetType().Name}: {exception.Message}{suppressed}", "OptionalNativeJson");
+        }
+        catch (Exception)
+        {
+        }
     }
 
     private static void PutMongoIdSet(NetDataWriter writer, Il2CppSystem.Collections.Generic.HashSet<MongoID> values)
@@ -3490,7 +3541,7 @@ public static class EFTSerializationExtensions
     private static Il2CppSystem.Collections.Generic.Dictionary<MongoID, bool> GetMongoIdBoolDictionary(NetDataReader reader)
     {
         var count = reader.GetInt();
-        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, bool>();
+        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, bool>(count);
         for (var i = 0; i < count; i++) result[reader.GetMongoID()] = reader.GetBool();
         return result;
     }
@@ -3505,7 +3556,7 @@ public static class EFTSerializationExtensions
     private static Il2CppSystem.Collections.Generic.Dictionary<MongoID, int> GetMongoIdIntDictionary(NetDataReader reader)
     {
         var count = reader.GetInt();
-        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>();
+        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, int>(count);
         for (var i = 0; i < count; i++) result[reader.GetMongoID()] = reader.GetInt();
         return result;
     }
@@ -3520,7 +3571,7 @@ public static class EFTSerializationExtensions
     private static Il2CppSystem.Collections.Generic.Dictionary<MongoID, byte> GetMongoIdByteDictionary(NetDataReader reader)
     {
         var count = reader.GetInt();
-        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, byte>();
+        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, byte>(count);
         for (var i = 0; i < count; i++) result[reader.GetMongoID()] = reader.GetByte();
         return result;
     }
@@ -3560,7 +3611,7 @@ public static class EFTSerializationExtensions
     private static Il2CppSystem.Collections.Generic.Dictionary<MongoID, Profile.BattlePassDocumentLimitData> GetBattlePassDocumentLimits(NetDataReader reader)
     {
         var count = reader.GetInt();
-        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, Profile.BattlePassDocumentLimitData>();
+        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, Profile.BattlePassDocumentLimitData>(count);
         for (var i = 0; i < count; i++)
         {
             var id = reader.GetMongoID();
@@ -3590,7 +3641,7 @@ public static class EFTSerializationExtensions
     private static Il2CppSystem.Collections.Generic.Dictionary<MongoID, SeasonalRewardData> GetSeasonalRewards(NetDataReader reader)
     {
         var count = reader.GetInt();
-        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, SeasonalRewardData>();
+        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, SeasonalRewardData>(count);
         for (var i = 0; i < count; i++)
         {
             var id = reader.GetMongoID();
@@ -3609,7 +3660,7 @@ public static class EFTSerializationExtensions
     private static Il2CppSystem.Collections.Generic.Dictionary<MongoID, TraderInfoDescriptor> GetTraderInfoDictionary(NetDataReader reader)
     {
         var count = reader.GetInt();
-        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, TraderInfoDescriptor>();
+        var result = new Il2CppSystem.Collections.Generic.Dictionary<MongoID, TraderInfoDescriptor>(count);
         for (var i = 0; i < count; i++) result[reader.GetMongoID()] = reader.GetEFTTraderInfoDescriptor();
         return result;
     }
@@ -5321,5 +5372,3 @@ public static class EFTSerializationExtensions
         };
     }
 }
-
-

@@ -466,15 +466,20 @@ public static class RequestSubPackets
 		{
 			int value = MissingIds?.Count ?? 0;
 			int num = 0;
+			int rawCount = 0;
+			List<int> answeredIds = new List<int>();
+			List<int> notFoundIds = new List<int>();
 			if (MissingIds != null && server.CoopHandler != null)
 			{
 				foreach (int missingId in MissingIds)
 				{
 					if (!server.CoopHandler.Players.TryGetValue(missingId, out var value2))
 					{
+						notFoundIds.Add(missingId);
 						continue;
 					}
 					num++;
+					answeredIds.Add(missingId);
 					SendCharacterPacket sendCharacterPacket = SendCharacterPacket.FromValue(new PlayerInfoPacket
 					{
 						Profile = value2.Profile,
@@ -489,9 +494,12 @@ public static class RequestSubPackets
 						{
 							sendCharacterPacket.PlayerInfoPacket.RawProfile = raw;
 							flag = true;
+							rawCount++;
 						}
 					}
-					FikaGlobals.LogWarning($"[CharRelay] host answered a character request from peer {peer.Id}: netId={value2.NetId} profile={value2.Profile?.ProfileId} isAI={value2.IsAI} raw={(flag ? "original-bytes" : "reserialized")}", "HandleRequest");
+#if DEBUG
+					FikaGlobals.LogInfo($"[CharRelay] host answered a character request from peer {peer.Id}: netId={value2.NetId} profile={value2.Profile?.ProfileId} isAI={value2.IsAI} raw={(flag ? "original-bytes" : "reserialized")}", "HandleRequest");
+#endif
 					if (value2.ActiveHealthController != null)
 					{
 						sendCharacterPacket.PlayerInfoPacket.HealthByteArray = value2.ActiveHealthController.SerializeState();
@@ -517,7 +525,25 @@ public static class RequestSubPackets
 					server.SendGenericPacketToPeer(EGenericSubPacketType.SendCharacter, sendCharacterPacket, peer);
 				}
 			}
-			FikaGlobals.LogWarning($"[CharSync] host answered a character request from peer {peer.Id}: asked={value} found={num}", "HandleRequest");
+			else if (MissingIds != null)
+			{
+				notFoundIds.AddRange(MissingIds);
+			}
+			FikaGlobals.LogWarning($"[CharSync] host answered a character request from peer {peer.Id}: asked={value} found={num} raw={rawCount} answered=[{FormatCharacterIds(answeredIds)}] notFound=[{FormatCharacterIds(notFoundIds)}]", "HandleRequest");
+		}
+
+		private static string FormatCharacterIds(List<int> ids)
+		{
+			const int DisplayLimit = 32;
+			if (ids == null || ids.Count == 0)
+			{
+				return "-";
+			}
+			if (ids.Count <= DisplayLimit)
+			{
+				return string.Join(",", ids);
+			}
+			return string.Join(",", ids.GetRange(0, DisplayLimit)) + ",...(" + (ids.Count - DisplayLimit) + " more)";
 		}
 
 		public void HandleResponse()

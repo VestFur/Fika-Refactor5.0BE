@@ -101,12 +101,8 @@ internal static class FikaExtractDiag
     /// 中转撤离封禁，正因如此，一次从未把玩家带走的转移才不会让他
     /// 困在 raid 的每一个撤离点上。
     /// </summary>
-    internal static void Sample(CoopGame game, ExfiltrationPoint[] points, List<string> handlerPoints, int countdownCount)
+    internal static void Sample()
     {
-        _ = game;
-        _ = points;
-        _ = handlerPoints;
-        _ = countdownCount;
         try
         {
             var player = LocalPlayer();

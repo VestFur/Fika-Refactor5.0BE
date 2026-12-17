@@ -833,12 +833,18 @@ internal static class FikaSentryAccess
     /// 有意义的情形会被写出；其余全部由去重写入器计数，因此一场战局无论帧率
     /// 多高都只花掉几行。
     /// </summary>
-    internal static void RuleVerdict(Player player, int raidId, string verdict)
+    internal static void RuleVerdict(Player player, int raidId, BotHostilityStatus verdict)
     {
-        var unarmed = IsUnarmed(player);
-        if (verdict == "Enemy")
+        if (verdict == BotHostilityStatus.Enemy)
         {
-            Line("rule-enemy:" + raidId + ":" + (unarmed ? "unarmed" : "armed"),
+            var unarmed = IsUnarmed(player);
+            var key = "rule-enemy:" + raidId + ":" + (unarmed ? "unarmed" : "armed");
+            if (!ShouldWrite(key))
+            {
+                return;
+            }
+
+            Line(key,
                 "card=unknown role=" + RoleOf(player) + " state=verify applied=no side=" + Side
                 + " verdict=Enemy target=player raidId=" + raidId
                 + " hands=" + (unarmed ? "empty" : "occupied")
@@ -848,11 +854,18 @@ internal static class FikaSentryAccess
             return;
         }
 
-        if (verdict == "Neutral" || verdict == "Ally")
+        if (verdict == BotHostilityStatus.Neutral || verdict == BotHostilityStatus.Ally)
         {
-            Line("rule-ok:" + raidId + ":" + verdict,
+            var key = "rule-ok:" + raidId + ":" + (verdict == BotHostilityStatus.Neutral ? "Neutral" : "Ally");
+            if (!ShouldWrite(key))
+            {
+                return;
+            }
+
+            var unarmed = IsUnarmed(player);
+            Line(key,
                 "card=swiped role=" + RoleOf(player) + " state=verify applied=yes side=" + Side
-                + " verdict=" + verdict + " target=player raidId=" + raidId
+                + " verdict=" + (verdict == BotHostilityStatus.Neutral ? "Neutral" : "Ally") + " target=player raidId=" + raidId
                 + " hands=" + (unarmed ? "empty" : "occupied")
                 + " sentries=" + CountLocalSentries()
                 + " -> result=this machine's sentry does not attack this player");
@@ -934,6 +947,25 @@ internal static class FikaSentryAccess
 
     private static string Short(string value) =>
         string.IsNullOrEmpty(value) ? "-" : value.Length > 8 ? value.Substring(0, 8) : value;
+
+    /// <summary>
+    /// 只读判断：这一行是否仍会被 <see cref="Line"/> 写入（与写入器使用同一套
+    /// 上限与去重 key）。调用方据此在构造昂贵日志文本和扫描本机哨兵之前早退。
+    /// </summary>
+    internal static bool ShouldWrite(string key)
+    {
+        try
+        {
+            lock (Written)
+            {
+                return Written.Count < MaxLines && !Written.Contains(key);
+            }
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
 
     /// <summary>
     /// 该族的写入器：有界、去重、绝不让异常抛进原生路径。它独立于

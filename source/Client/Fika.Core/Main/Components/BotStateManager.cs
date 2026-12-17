@@ -233,9 +233,9 @@ public sealed class BotStateManager(nint pointer) : MonoBehaviour(pointer)
 		{
 			_server.BatchSendStates(_writer);
 			_writtenPackets = 0u;
-			_headerWritten = false;
-			_writer.Reset();
 		}
+		_headerWritten = false;
+		_writer.Reset();
 	}
 
 	private void OnDestroy()

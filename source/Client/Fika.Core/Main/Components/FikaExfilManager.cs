@@ -99,7 +99,7 @@ public class FikaExfilManager(nint pointer) : MonoBehaviour(pointer)
 		FikaFlareExfil.FeedbackTick();
 		if (FikaExtractDiag.ShouldSample())
 		{
-			FikaExtractDiag.Sample(_game, _exfiltrationPoints, DescribeExtractionHandlers(), _countdownPoints.Count);
+			FikaExtractDiag.Sample();
 		}
 		_handlerSnapshot.Clear();
 		_handlerSnapshot.AddRange(_playerHandlers);
@@ -416,28 +416,31 @@ public class FikaExfilManager(nint pointer) : MonoBehaviour(pointer)
 			}
 			else
 			{
+				System.Collections.Generic.List<string> sharedPaidProfileIds = null;
 				if (IsPaidExfiltrationPoint(point))
 				{
-					SharePaidExfiltrationWithTheSquad(point);
+					sharedPaidProfileIds = SharePaidExfiltrationWithTheSquad(point);
 				}
-				FikaSingleton<IFikaNetworkManager>.Instance.SendGenericPacket(EGenericSubPacketType.ExfilCountdown, ExfilCountdown.FromValue(point.Settings.Name, point.ExfiltrationStartTime), broadcast: true);
+				string[] sharedPaidArray = sharedPaidProfileIds != null && sharedPaidProfileIds.Count > 0 ? sharedPaidProfileIds.ToArray() : null;
+				FikaSingleton<IFikaNetworkManager>.Instance.SendGenericPacket(EGenericSubPacketType.ExfilCountdown, ExfilCountdown.FromValue(point.Settings.Name, point.ExfiltrationStartTime, sharedPaidArray), broadcast: true);
 			}
 		}
 		_countdownPoints.Add(point);
 	}
 
-	private void SharePaidExfiltrationWithTheSquad(ExfiltrationPoint point)
+	private System.Collections.Generic.List<string> SharePaidExfiltrationWithTheSquad(ExfiltrationPoint point)
 	{
+		System.Collections.Generic.List<string> sharedTo = new System.Collections.Generic.List<string>();
 		try
 		{
 			if (!FikaBackendUtils.IsServer)
 			{
-				return;
+				return sharedTo;
 			}
 			FikaPlugin instance = FikaPlugin.Instance;
 			if (instance == null || instance.Settings?.PaidExfilHostSharesSquad?.Value != true)
 			{
-				return;
+				return sharedTo;
 			}
 			bool flag = false;
 			foreach (Player item in point.Entered)
@@ -450,7 +453,7 @@ public class FikaExfilManager(nint pointer) : MonoBehaviour(pointer)
 			}
 			if (!flag)
 			{
-				return;
+				return sharedTo;
 			}
 			int num = 0;
 			foreach (Player item2 in point.Entered)
@@ -466,6 +469,7 @@ public class FikaExfilManager(nint pointer) : MonoBehaviour(pointer)
 					{
 						point.OnItemTransferred(item2);
 						num++;
+						sharedTo.Add(item2.ProfileId);
 						FikaGlobals.LogInfo($"[CarExtract] the host paid, so '{point.Settings.Name}' now counts a teammate as paid too (they were inside the point): {item2.ProfileId}", "SharePaidExfiltrationWithTheSquad");
 					}
 					catch (System.Exception ex)
@@ -483,6 +487,7 @@ public class FikaExfilManager(nint pointer) : MonoBehaviour(pointer)
 		{
 			FikaGlobals.LogWarning($"[CarExtract] sharing the host's payment failed at '{point.Settings?.Name}': {ex2.Message}", "SharePaidExfiltrationWithTheSquad");
 		}
+		return sharedTo;
 	}
 
 	internal static void ExpandExitCapacity(bool isServer)

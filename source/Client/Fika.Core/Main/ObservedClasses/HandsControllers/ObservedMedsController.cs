@@ -55,7 +55,14 @@ internal sealed class ObservedMedsController : Player.MedsController
         _disposed = true;
         _lifetime.Cancel();
         ObservedOperation?.UnbindEvents();
-        NativeBaseCalls.Call81(this);
+        try
+        {
+            NativeBaseCalls.Call81(this);
+        }
+        catch (Exception ex)
+        {
+            FikaGlobals.LogWarning("[Destroy] the observed meds controller's base Destroy threw while the world was being torn down: " + ex.GetType().Name, "Destroy");
+        }
         _lifetime.Dispose();
     }
 

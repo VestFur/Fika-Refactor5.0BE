@@ -294,8 +294,7 @@ internal sealed class BossSentryHostilityRule_EvaluateHostility_Patch : ModulePa
 
             var raidId = -1;
             try { raidId = player.RaidId; } catch (System.Exception) { }
-            var verdict = __result.ToString();
-            FikaSentryAccess.RuleVerdict(player, raidId, verdict);
+            FikaSentryAccess.RuleVerdict(player, raidId, __result);
         }
         catch (System.Exception)
         {

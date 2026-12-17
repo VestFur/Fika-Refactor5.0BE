@@ -1,4 +1,4 @@
-﻿using FikaServer.Models.Fika.Headless;
+using FikaServer.Models.Fika.Headless;
 using SPTarkov.Common.Models.Logging;
 using SPTarkov.DI.Annotations;
 using SPTarkov.Server.Core.Servers;
@@ -15,7 +15,9 @@ public class HeadlessRequesterWebSocket(SaveServer saveServer, JsonUtil jsonUtil
 {
     private readonly ConcurrentDictionary<string, WebSocket> requesterWebSockets = [];
     private readonly ConcurrentDictionary<string, ConcurrentQueue<string>> pendingMessages = [];
-    private readonly SemaphoreSlim sendGate = new(1, 1);
+    // 每个请求方各自串行发送；一个卡住的请求方不再让其他请求方
+    // 的全部通知排队（仍保留每个 session 内的入队+刷新顺序）。
+    private readonly ConcurrentDictionary<string, SemaphoreSlim> sessionSendGates = [];
 
     public string GetHookUrl()
     {
@@ -76,10 +78,11 @@ public class HeadlessRequesterWebSocket(SaveServer saveServer, JsonUtil jsonUtil
         var serialized = jsonUtil.Serialize(message)
             ?? throw new InvalidOperationException("Cannot serialize headless requester notification");
 
-        // 把入队与刷新作为一个操作串行化。如果在获取 sendGate 之前
+        // 把入队与刷新作为一个操作串行化。如果在获取 session 闸门之前
         // 就完成赋值，第二个通知可能在第一个通知的刷新仍等待时
         // 将其覆盖，从而在快速连续的 COMPLETE/状态回调中
         // 丢失更早的加入事件。
+        var sendGate = GetSessionSendGate(sessionID);
         await sendGate.WaitAsync();
         try
         {
@@ -91,9 +94,15 @@ public class HeadlessRequesterWebSocket(SaveServer saveServer, JsonUtil jsonUtil
 
     private async Task FlushPendingAsync(string sessionID)
     {
+        var sendGate = GetSessionSendGate(sessionID);
         await sendGate.WaitAsync();
         try { await FlushPendingUnsafeAsync(sessionID); }
         finally { sendGate.Release(); }
+    }
+
+    private SemaphoreSlim GetSessionSendGate(string sessionID)
+    {
+        return sessionSendGates.GetOrAdd(sessionID, static _ => new SemaphoreSlim(1, 1));
     }
 
     private async Task FlushPendingUnsafeAsync(string sessionID)

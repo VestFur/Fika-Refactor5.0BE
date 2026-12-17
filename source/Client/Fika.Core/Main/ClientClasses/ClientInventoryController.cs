@@ -71,6 +71,22 @@ public sealed class ClientInventoryController : BaseInventoryController
 
 	private const int MaxMarkedKnownItemIds = 40000;
 
+	private const float InventoryRecoveryRequestInterval = 10f;
+
+	private const float InventoryRecoverySlowRequestInterval = 30f;
+
+	private bool _inventoryRecoveryPending;
+
+	private ushort _inventoryRecoveryRequestId;
+
+	private ushort _inventoryRecoveryMinRequestId;
+
+	private float _inventoryRecoveryLastRequestAt;
+
+	private int _inventoryRecoveryAttempts;
+
+	internal bool InventoryRecoveryPending => _inventoryRecoveryPending;
+
 	public FikaPlayer FikaPlayer { get; }
 
 	public override bool HasDiscardLimits => false;
@@ -136,11 +152,49 @@ public sealed class ClientInventoryController : BaseInventoryController
 
 	private async Task HandleOperation(EFT.InventoryLogic.Operations.AbstractOperation operation, Callback callback)
 	{
-		if (_player.HealthController.IsAlive)
+		try
 		{
-			await Task.Yield();
+			if (_player.HealthController.IsAlive)
+			{
+				await Task.Yield();
+			}
+			RunClientOperation(operation, callback);
 		}
-		RunClientOperation(operation, callback);
+		catch (Exception ex)
+		{
+			try
+			{
+				FikaGlobals.LogError($"{ID} - client inventory operation threw class={operation?.GetIl2CppType().Name} id={operation?.Id}: {ex}", "HandleOperation");
+			}
+			catch
+			{
+				FikaGlobals.LogError($"{ID} - client inventory operation threw: {ex}", "HandleOperation");
+			}
+			try
+			{
+				NativeInteractionRelease.Release(FikaPlayer, "client-operation-exception");
+			}
+			catch (Exception value)
+			{
+				FikaGlobals.LogError($"{ID} - Failed to release the interaction state for the failed operation: {value}", "HandleOperation");
+			}
+			try
+			{
+				operation?.Dispose();
+			}
+			catch (Exception value2)
+			{
+				FikaGlobals.LogError($"[InventoryRepair] {ID} - disposing the failed operation threw, its item events may stay registered: {value2}", "HandleOperation");
+			}
+			try
+			{
+				callback?.Fail("client inventory operation failed: " + ex.Message, 1);
+			}
+			catch (Exception value3)
+			{
+				FikaGlobals.LogError($"{ID} - Failed to fail the client inventory operation locally: {value3}", "HandleOperation");
+			}
+		}
 	}
 
 	public ClientInventoryOperationHandler GetHandler()
@@ -194,6 +248,29 @@ public sealed class ClientInventoryController : BaseInventoryController
 
 	private void RunClientOperation(EFT.InventoryLogic.Operations.AbstractOperation operation, Callback callback)
 	{
+		if (_inventoryRecoveryPending)
+		{
+			FikaGlobals.LogWarning($"{ID} - refusing inventory operation {operation.Id} ({operation.GetIl2CppType().Name}) while an authoritative inventory resync is pending", "RunClientOperation");
+			NativeInteractionRelease.Release(FikaPlayer, "inventory-recovery-pending");
+			try
+			{
+				operation.Dispose();
+			}
+			catch (Exception value)
+			{
+				FikaGlobals.LogError($"[InventoryRepair] {ID} - disposing the refused operation {operation.Id} threw: {value}", "RunClientOperation");
+			}
+			try
+			{
+				callback?.Fail("The inventory is being resynchronized with the host.", 1);
+			}
+			catch (Exception value2)
+			{
+				FikaGlobals.LogWarning(ID + " - reporting the recovery-refused operation failed: " + value2.Message, "RunClientOperation");
+			}
+			return;
+		}
+
 		if (!CanExecute(operation))
 		{
 			try
@@ -273,24 +350,32 @@ public sealed class ClientInventoryController : BaseInventoryController
 			callback?.Fail("A payment for this extraction point is already being processed.");
 			return;
 		}
+		if (_activeOperationHandlers.Count >= 32)
+		{
+			FikaGlobals.LogError($"{ID} - refusing a new inventory operation ({operation.GetIl2CppType().Name}, id {operation.Id}): {_activeOperationHandlers.Count} operations are still waiting for the host. " + "This machine is being flooded with interactions; the operation fails locally instead of piling up", "RunClientOperation");
+			NativeInteractionRelease.Release(FikaPlayer, "operation-cap");
+			try
+			{
+				operation.Dispose();
+			}
+			catch (Exception value)
+			{
+				FikaGlobals.LogError($"[InventoryRepair] {ID} - disposing the refused operation {operation.Id} threw, its item events may stay registered: {value}", "RunClientOperation");
+			}
+			try
+			{
+				callback?.Fail("Too many inventory operations are still waiting for the host.", 1);
+			}
+			catch (Exception ex)
+			{
+				FikaGlobals.LogWarning(ID + " - reporting the refused operation failed: " + ex.Message, "RunClientOperation");
+			}
+			return;
+		}
 		ClientInventoryOperationHandler clientInventoryOperationHandler = _clientInventoryOperationHandlerPool.Get();
 		ushort num = operation.Id;
 		try
 		{
-			if (_activeOperationHandlers.Count >= 32)
-			{
-				FikaGlobals.LogError($"{ID} - refusing a new inventory operation ({operation.GetIl2CppType().Name}, id {operation.Id}): {_activeOperationHandlers.Count} operations are still waiting for the host. " + "This machine is being flooded with interactions; the operation fails locally instead of piling up", "RunClientOperation");
-				try
-				{
-					callback?.Fail("Too many inventory operations are still waiting for the host.", 1);
-					return;
-				}
-				catch (Exception ex)
-				{
-					FikaGlobals.LogWarning(ID + " - reporting the refused operation failed: " + ex.Message, "RunClientOperation");
-					return;
-				}
-			}
 			clientInventoryOperationHandler.Set(this, operation, callback);
 			num = AddOperationCallback(operation, clientInventoryOperationHandler.ServerStatusDelegate);
 			_activeOperationHandlers[num] = clientInventoryOperationHandler;
@@ -399,6 +484,11 @@ public sealed class ClientInventoryController : BaseInventoryController
 				{
 					FikaGlobals.LogError($"{ID} - No acknowledgement for inventory operation {operationNum} after {30000} ms, failing it locally: {handler.Operation}", "WatchOperationAcknowledgement");
 					handler.FailWithoutServerStatus("The host never acknowledged the inventory operation.");
+					MainThreadDispatcher.RunAsync(() =>
+					{
+						BeginInventoryRecovery($"operation {operationNum} acknowledgement timeout");
+						return Task.CompletedTask;
+					}).Forget();
 				}
 				return;
 			}
@@ -407,11 +497,208 @@ public sealed class ClientInventoryController : BaseInventoryController
 			{
 				FikaGlobals.LogError($"{ID} - Inventory operation {operationNum} was acknowledged but never finished after {50000} ms, failing it locally: {handler.Operation}", "WatchOperationAcknowledgement");
 				handler.FailWithoutServerStatus("The host did not finish the inventory operation.");
+				MainThreadDispatcher.RunAsync(() =>
+				{
+					BeginInventoryRecovery($"operation {operationNum} completion timeout");
+					return Task.CompletedTask;
+				}).Forget();
 			}
 		}
 		catch (Exception value3)
 		{
 			FikaGlobals.LogError($"{ID} - Inventory operation acknowledgement watchdog failed: {value3}", "WatchOperationAcknowledgement");
+		}
+	}
+
+	/// <summary>
+	/// 一次库存操作回执超时/丢失，说明本地与主机的物品栏可能开始分叉。
+	/// 此时不再靠“本地判失败”一刀切：进入库存恢复状态，禁止新的本地库存操作，
+	/// 向主机请求当前玩家的权威库存快照，收到后整棵物品树替换回来。
+	/// </summary>
+	internal void BeginInventoryRecovery(string reason)
+	{
+		if (_inventoryRecoveryPending)
+		{
+			return;
+		}
+
+		_inventoryRecoveryPending = true;
+		_inventoryRecoveryAttempts = 0;
+		_inventoryRecoveryMinRequestId = 0;
+		_inventoryRecoveryLastRequestAt = 0f;
+		FikaGlobals.LogWarning($"{ID} - inventory recovery started: {reason}", "InventoryRecovery");
+		try
+		{
+			FikaNotifications.DisplayMessageNotification("Network sync lost; synchronizing inventory with the host...", ENotificationDurationType.Default, ENotificationIconType.Alert);
+		}
+		catch (Exception exception)
+		{
+			FikaGlobals.LogWarning($"{ID} - could not display the inventory recovery notification: {exception.Message}", "InventoryRecovery");
+		}
+
+		SendInventoryRecoveryRequest();
+	}
+
+	/// <summary>
+	/// 收到一个无法匹配到活动操作的回执。控制通道保证快照之前的回执不会
+	/// 排在快照响应之后；因此快照完成后再出现的孤立回执只可能说明主机在
+	/// 快照之后又完成了某个操作，需要再做一次权威对账。
+	/// </summary>
+	internal void RequestInventoryRecoveryFromUnknownCallback(ushort callbackId)
+	{
+		if (_inventoryRecoveryPending)
+		{
+			return;
+		}
+
+		BeginInventoryRecovery($"unmatched inventory operation callback {callbackId}");
+	}
+
+	internal void TickInventoryRecovery()
+	{
+		if (!_inventoryRecoveryPending)
+		{
+			return;
+		}
+
+		float interval = (_inventoryRecoveryAttempts < 3) ? InventoryRecoveryRequestInterval : InventoryRecoverySlowRequestInterval;
+		if (Time.realtimeSinceStartup - _inventoryRecoveryLastRequestAt >= interval)
+		{
+			SendInventoryRecoveryRequest();
+		}
+	}
+
+	private void SendInventoryRecoveryRequest()
+	{
+		if (!_inventoryRecoveryPending)
+		{
+			return;
+		}
+
+		try
+		{
+			IFikaNetworkManager networkManager = FikaPlayer.PacketSender?.NetworkManager;
+			if (networkManager == null)
+			{
+				FikaGlobals.LogWarning($"{ID} - cannot request an inventory snapshot: the network manager is not available", "InventoryRecovery");
+				_inventoryRecoveryLastRequestAt = Time.realtimeSinceStartup;
+				return;
+			}
+
+			_inventoryRecoveryAttempts++;
+			_inventoryRecoveryLastRequestAt = Time.realtimeSinceStartup;
+			ushort requestId = ++_inventoryRecoveryRequestId;
+			if (requestId == 0)
+			{
+				requestId = ++_inventoryRecoveryRequestId;
+			}
+			if (_inventoryRecoveryAttempts == 1)
+			{
+				_inventoryRecoveryMinRequestId = requestId;
+			}
+
+			InventoryRecoveryRequestPacket packet = new()
+			{
+				NetId = FikaPlayer.NetId,
+				RequestId = requestId
+			};
+			networkManager.SendData(ref packet, DeliveryMethod.ReliableOrdered);
+			FikaGlobals.LogWarning($"{ID} - requested an authoritative inventory snapshot (request {requestId}, attempt {_inventoryRecoveryAttempts})", "InventoryRecovery");
+		}
+		catch (Exception exception)
+		{
+			FikaGlobals.LogError($"{ID} - could not request an authoritative inventory snapshot: {exception}", "InventoryRecovery");
+		}
+	}
+
+	/// <summary>
+	/// 主机返回的权威物品栏。应用前先取消所有本地未完成操作和回执，
+	/// 否则它们会在新物品树上再次执行，等于重复执行已经成功的操作。
+	/// </summary>
+	internal void ReceiveAuthoritativeInventoryRecovery(ushort requestId, InventoryDescriptor descriptor)
+	{
+		if (!_inventoryRecoveryPending)
+		{
+			FikaGlobals.LogInfo($"{ID} - ignoring an unsolicited inventory snapshot (request {requestId})", "InventoryRecovery");
+			return;
+		}
+
+		if (unchecked((short)(requestId - _inventoryRecoveryMinRequestId)) < 0)
+		{
+			FikaGlobals.LogInfo($"{ID} - ignoring a stale inventory snapshot (request {requestId}, recovery starts at {_inventoryRecoveryMinRequestId})", "InventoryRecovery");
+			return;
+		}
+
+		Inventory snapshot;
+		try
+		{
+			snapshot = descriptor?.ToInventory();
+		}
+		catch (Exception exception)
+		{
+			FikaGlobals.LogError($"{ID} - failed to decode the authoritative inventory snapshot (request {requestId}): {exception}", "InventoryRecovery");
+			return;
+		}
+
+		if (snapshot == null)
+		{
+			FikaGlobals.LogError($"{ID} - the authoritative inventory snapshot decoded to nothing (request {requestId})", "InventoryRecovery");
+			return;
+		}
+
+		FikaGlobals.LogWarning($"{ID} - applying the authoritative inventory snapshot (request {requestId}, latest {_inventoryRecoveryRequestId})", "InventoryRecovery");
+
+		if (_activeOperationHandlers.Count > 0)
+		{
+			System.Collections.Generic.List<ClientInventoryOperationHandler> handlers = new(_activeOperationHandlers.Values);
+			foreach (ClientInventoryOperationHandler handler in handlers)
+			{
+				try
+				{
+					handler.FailWithoutServerStatus("The inventory was resynchronized with the host.");
+				}
+				catch (Exception exception)
+				{
+					FikaGlobals.LogError($"{ID} - failing pending operation during inventory recovery threw: {exception}", "InventoryRecovery");
+				}
+			}
+		}
+
+		_activeOperationHandlers.Clear();
+		_carExtractPayments.Clear();
+		FikaPlayer.OperationCallbacks.Clear();
+
+		try
+		{
+			NativeInteractionRelease.Release(FikaPlayer, "inventory-recovery-applied");
+		}
+		catch (Exception exception)
+		{
+			FikaGlobals.LogWarning($"{ID} - releasing the interaction state after inventory recovery threw: {exception.Message}", "InventoryRecovery");
+		}
+
+		try
+		{
+			ReplaceInventoryFromNetwork(snapshot);
+			_markedKnownItemIds.Clear();
+		}
+		catch (Exception exception)
+		{
+			FikaGlobals.LogError($"{ID} - failed to apply the authoritative inventory snapshot: {exception}", "InventoryRecovery");
+			return;
+		}
+
+		_inventoryRecoveryPending = false;
+		_inventoryRecoveryAttempts = 0;
+		_inventoryRecoveryLastRequestAt = 0f;
+		FikaGlobals.LogWarning($"{ID} - inventory recovery completed (request {requestId})", "InventoryRecovery");
+		try
+		{
+			FikaNotifications.DisplayMessageNotification("Inventory synchronized with the host.", ENotificationDurationType.Default, ENotificationIconType.EntryPoint);
+		}
+		catch (Exception exception)
+		{
+			FikaGlobals.LogWarning($"{ID} - could not display the inventory recovery completion notification: {exception.Message}", "InventoryRecovery");
 		}
 	}
 
@@ -519,6 +806,9 @@ public sealed class ClientInventoryController : BaseInventoryController
 
 	public void ClearPool()
 	{
+		_inventoryRecoveryPending = false;
+		_inventoryRecoveryAttempts = 0;
+		_inventoryRecoveryLastRequestAt = 0f;
 		foreach (ushort key in _activeOperationHandlers.Keys)
 		{
 			FikaPlayer.OperationCallbacks.Remove(key);

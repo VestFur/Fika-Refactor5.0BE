@@ -232,7 +232,7 @@ public class HostGameController : BaseGameController
 				{
 					Logger.LogError("Host timer SessionTime did not become available before the initialization timeout.");
 					_server.HostReady = false;
-					yield break;
+					throw new System.InvalidOperationException("Host timer SessionTime did not become available before the initialization timeout.");
 				}
 				yield return endOfFrame;
 			}
@@ -328,6 +328,7 @@ public class HostGameController : BaseGameController
 			FirstOperationId = 0,
 			IsZombie = profile.Info.Settings.UseSimpleAnimator
 		}, isAlive: true, isAi: true, position, netId);
+		_coopHandler?.RecordCharacterSyncIdentity(netId, profile, mongoId, 0);
 		sendCharacterPacket.PlayerInfoPacket.HealthByteArray = profile.Health.SerializeHealthInfo();
 		System.Collections.Generic.List<NetPeer> list = new System.Collections.Generic.List<NetPeer>();
 		_server.NetServer.GetConnectedPeers(list);
@@ -630,44 +631,55 @@ public class HostGameController : BaseGameController
 			float nextReportAt = 0f;
 			int syncCeiling = System.Math.Max(10, FikaPlugin.Instance.Settings.HostSyncConfirmSeconds.Value);
 			int pushes = 0;
-			while (true)
+			_server.CharacterSyncConfirmationActive = true;
+			try
 			{
-				int num3 = _server.ClientsNotSyncedToCurrent(out var current);
-				if (num3 == 0)
+				while (true)
 				{
-					if (current > 0)
+					int num3 = _server.ClientsNotSyncedToCurrent(out var current);
+					if (num3 == 0)
 					{
-						LoadSync.Report("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] every client confirmed sync version " + current + ((pushes > 0) ? (" (after re-pushing the table " + pushes + " time(s))") : string.Empty));
-					}
-					break;
-				}
-				float num4 = Time.realtimeSinceStartup - syncWaitStartedAt;
-				if (num4 >= nextPushAt)
-				{
-					nextPushAt = num4 + 2f;
-					try
-					{
-						if (_server.BroadcastAllCharacters("the host is waiting for the sync confirmation") > 0)
+						if (current > 0)
 						{
-							pushes++;
+							LoadSync.Report("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] every client confirmed sync version " + current + ((pushes > 0) ? (" (after re-pushing the table " + pushes + " time(s))") : string.Empty));
+						}
+						break;
+					}
+					float num4 = Time.realtimeSinceStartup - syncWaitStartedAt;
+					if (num4 >= nextPushAt)
+					{
+						nextPushAt = num4 + 2f;
+						try
+						{
+							var unsyncedPeers = _server.GetPeersNotSyncedToCurrent(out _);
+							if (unsyncedPeers.Count > 0 &&
+								_server.BroadcastAllCharacters("the host is waiting for the sync confirmation", unsyncedPeers) > 0)
+							{
+								pushes++;
+							}
+						}
+						catch (System.Exception ex)
+						{
+							LoadSync.Warn("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] re-pushing the character table failed: " + ex.Message);
 						}
 					}
-					catch (System.Exception ex)
+					if (num4 >= nextReportAt)
 					{
-						LoadSync.Warn("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] re-pushing the character table failed: " + ex.Message);
+						nextReportAt = num4 + 10f;
+						LoadSync.Warn("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] still waiting for " + num3 + " client(s) to confirm sync version " + current + " (" + num4.ToString("0") + "s of " + syncCeiling + "s, " + pushes + " re-push(es) so far)");
 					}
+					if (num4 >= (float)syncCeiling)
+					{
+						LoadSync.Warn("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] " + num3 + " client(s) still have not confirmed sync version " + current + " after " + num4.ToString("0") + "s (ceiling): starting anyway and letting their own missing-character self-check finish the job - raise 'Load Sync: Host Sync Confirmation' if this needs to wait longer");
+						break;
+					}
+					await System.Threading.Tasks.Task.Delay(100);
 				}
-				if (num4 >= nextReportAt)
-				{
-					nextReportAt = num4 + 10f;
-					LoadSync.Warn("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] still waiting for " + num3 + " client(s) to confirm sync version " + current + " (" + num4.ToString("0") + "s of " + syncCeiling + "s, " + pushes + " re-push(es) so far)");
-				}
-				if (num4 >= (float)syncCeiling)
-				{
-					LoadSync.Warn("HostGameController.WaitForOtherPlayersToLoad", "[CharSync] " + num3 + " client(s) still have not confirmed sync version " + current + " after " + num4.ToString("0") + "s (ceiling): starting anyway and letting their own missing-character self-check finish the job - raise 'Load Sync: Host Sync Confirmation' if this needs to wait longer");
-					break;
-				}
-				await System.Threading.Tasks.Task.Delay(100);
+			}
+			finally
+			{
+				_server.CharacterSyncConfirmationActive = false;
+				_coopHandler?.RequestCharacterResync();
 			}
 		}
 		if (timedOut)

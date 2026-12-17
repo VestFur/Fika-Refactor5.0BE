@@ -72,6 +72,15 @@ public partial class LiteNetManager : IEnumerable<LiteNetPeer>
 
     private NetEvent _pendingEventHead;
     private NetEvent _pendingEventTail;
+    private NetEvent _priorityEventHead;
+    private NetEvent _priorityEventTail;
+
+    /// <summary>
+    /// Receive events on this channel jump ahead of the regular event backlog and are
+    /// not subject to <see cref="MaxEventsPerPoll"/>. Fika uses channel 1 for inventory
+    /// operations and their confirmations so an ack cannot sit behind a bot-state flood.
+    /// </summary>
+    public byte PriorityChannel = 1;
 
     private NetEvent _netEventPoolHead;
     private readonly ILiteNetEventListener _netEventListener;
@@ -1151,16 +1160,32 @@ public partial class LiteNetManager : IEnumerable<LiteNetPeer>
                 evt.DeliveryMethod = method;
                 evt.ChannelNumber = channelNumber;
 
-                if (_pendingEventTail == null)
+                if (channelNumber == PriorityChannel)
                 {
-                    _pendingEventHead = evt;
+                    if (_priorityEventTail == null)
+                    {
+                        _priorityEventHead = evt;
+                    }
+                    else
+                    {
+                        _priorityEventTail.Next = evt;
+                    }
+
+                    _priorityEventTail = evt;
                 }
                 else
                 {
-                    _pendingEventTail.Next = evt;
-                }
+                    if (_pendingEventTail == null)
+                    {
+                        _pendingEventHead = evt;
+                    }
+                    else
+                    {
+                        _pendingEventTail.Next = evt;
+                    }
 
-                _pendingEventTail = evt;
+                    _pendingEventTail = evt;
+                }
             }
         }
     }
@@ -1258,6 +1283,12 @@ public partial class LiteNetManager : IEnumerable<LiteNetPeer>
         SendToAll(data, options, null);
 
     /// <summary>
+    /// Send data to all connected peers on a specific LiteNetLib channel.
+    /// </summary>
+    public void SendToAll(ReadOnlySpan<byte> data, DeliveryMethod options, byte channelNumber) =>
+        SendToAll(data, options, null, channelNumber);
+
+    /// <summary>
     /// Send data to all connected peers (channel - 0)
     /// </summary>
     /// <param name="data">Data</param>
@@ -1273,6 +1304,28 @@ public partial class LiteNetManager : IEnumerable<LiteNetPeer>
                 if (netPeer != excludePeer)
                 {
                     netPeer.Send(data, options);
+                }
+            }
+        }
+        finally
+        {
+            _peersLock.ExitReadLock();
+        }
+    }
+
+    /// <summary>
+    /// Send data to all connected peers on a specific LiteNetLib channel.
+    /// </summary>
+    public void SendToAll(ReadOnlySpan<byte> data, DeliveryMethod options, LiteNetPeer excludePeer, byte channelNumber)
+    {
+        try
+        {
+            _peersLock.EnterReadLock();
+            for (var netPeer = _headPeer; netPeer != null; netPeer = netPeer.NextPeer)
+            {
+                if (netPeer != excludePeer)
+                {
+                    netPeer.Send(data, options, channelNumber);
                 }
             }
         }
@@ -1451,8 +1504,12 @@ public partial class LiteNetManager : IEnumerable<LiteNetPeer>
 
         NetEvent pendingEvent;
         NetEvent pendingTail;
+        NetEvent priorityEvent;
         lock (_eventLock)
         {
+            priorityEvent = _priorityEventHead;
+            _priorityEventHead = null;
+            _priorityEventTail = null;
             pendingEvent = _pendingEventHead;
             pendingTail = _pendingEventTail;
             _pendingEventHead = null;
@@ -1463,13 +1520,27 @@ public partial class LiteNetManager : IEnumerable<LiteNetPeer>
         // new value on its next call. Zero keeps the original unbounded loop exactly as it was.
         var budget = MaxEventsPerPoll;
         var delivered = 0;
+
+        // Control-channel events are never deferred by the regular event budget. Their order within
+        // the control channel is preserved; cross-channel ordering is already not guaranteed by
+        // LiteNetLib, and inventory operations/recovery only rely on the control channel's order.
+        while (priorityEvent != null)
+        {
+            var nextPriority = priorityEvent.Next;
+            ProcessEvent(priorityEvent);
+            delivered++;
+            priorityEvent = nextPriority;
+        }
+
+        var normalDelivered = 0;
         while (pendingEvent != null)
         {
             var next = pendingEvent.Next;
             ProcessEvent(pendingEvent);
             delivered++;
+            normalDelivered++;
 
-            if (budget > 0 && delivered >= budget && next != null)
+            if (budget > 0 && normalDelivered >= budget && next != null)
             {
                 // Put the rest back in front of whatever arrived while this call ran; the snapshot's tail is
                 // still known here, so re-linking is O(1) and the delivery order is unchanged.
@@ -1714,6 +1785,8 @@ public partial class LiteNetManager : IEnumerable<LiteNetPeer>
         _connectedPeersCount = 0;
         _pendingEventHead = null;
         _pendingEventTail = null;
+        _priorityEventHead = null;
+        _priorityEventTail = null;
     }
 
     /// <summary>

@@ -267,6 +267,47 @@ internal static class PlantDiag
     }
 
     /// <summary>
+    /// 本机物品栏中是否存在某个模板的物品（任意一个即可），按模板查找，
+    /// 不遍历整个背包，也不做逐物品的模板字符串转换。
+    /// </summary>
+    internal static bool HasLocalTemplate(string filter)
+    {
+        if (string.IsNullOrEmpty(filter))
+        {
+            return false;
+        }
+
+        var inventory = LocalPlayer?.Profile?.Inventory;
+        if (inventory == null)
+        {
+            return false;
+        }
+
+        try
+        {
+            var matches = inventory.GetAllItemByTemplate(filter);
+            if (matches == null)
+            {
+                return false;
+            }
+
+            foreach (var candidate in matches)
+            {
+                if (candidate != null)
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>
     /// 某个原生物品是否仍挂在容器里。对根本没有父级的物品，Item.get_Parent() 会抛
     /// 异常（"Trying to get parent of an item that doesn't have a parent: ..."），因此
     /// 只能通过该异常来读取答案。
@@ -330,68 +371,6 @@ internal static class PlantDiag
         }
     }
 
-    internal static List<Item> LocalInventoryItems()
-    {
-        var result = new List<Item>();
-        var inventory = LocalPlayer?.Profile?.Inventory;
-        if (inventory == null)
-        {
-            return result;
-        }
-
-        try
-        {
-            foreach (var item in inventory.GetPlayerItems(EPlayerItems.All))
-            {
-                if (item != null)
-                {
-                    result.Add(item);
-                }
-            }
-        }
-        catch (Exception exception)
-        {
-            // EPlayerItems.All 还会遍历藏身处的储物箱；那么在突袭里遍历突袭容器就够了。
-            try
-            {
-                foreach (var item in inventory.GetPlayerItems(EPlayerItems.NonQuestItems))
-                {
-                    if (item != null)
-                    {
-                        result.Add(item);
-                    }
-                }
-            }
-            catch
-            {
-                // 没有可继续扫描的了：返回已有的结果。
-            }
-        }
-        return result;
-    }
-
-
-    private static Item FindByTemplate(List<Item> items, string filter)
-    {
-        if (string.IsNullOrEmpty(filter))
-        {
-            return null;
-        }
-        foreach (var item in items)
-        {
-            if (string.Equals(SafeTemplate(item), filter, StringComparison.OrdinalIgnoreCase))
-            {
-                return item;
-            }
-        }
-        return null;
-    }
-
-
-
-
-
-
 }
 
 /// <summary>
@@ -417,15 +396,15 @@ internal sealed class ItemTriggerRequirement_Check_Patch : ModulePatch
     {
         try
         {
+            if (__result || !PlantDiag.IsLocalController(__0))
+            {
+                return;
+            }
+
             var filter = __instance?._itemRequirementId;
-            var items = PlantDiag.LocalInventoryItems();
-            var found = items.FirstOrDefault(item =>
-                string.Equals(PlantDiag.SafeTemplate(item), filter, StringComparison.OrdinalIgnoreCase));
-            
-            if (!__result && PlantDiag.IsLocalController(__0) && PlantDiag.FixAllowed(found != null))
+            if (PlantDiag.FixAllowed(PlantDiag.HasLocalTemplate(filter)))
             {
                 __result = true;
-                
             }
         }
         catch (Exception exception)
@@ -454,121 +433,16 @@ internal sealed class ItemTriggerRequirement_TryRedeem_Patch : ModulePatch
     {
         try
         {
+            if (__result || !PlantDiag.IsLocalController(__0))
+            {
+                return;
+            }
+
             var filter = __instance?._itemRequirementId;
-            var items = PlantDiag.LocalInventoryItems();
-            var found = items.FirstOrDefault(item =>
-                string.Equals(PlantDiag.SafeTemplate(item), filter, StringComparison.OrdinalIgnoreCase));
-            
-            
-            if (!__result && PlantDiag.IsLocalController(__0) && PlantDiag.FixAllowed(found != null))
+            if (PlantDiag.FixAllowed(PlantDiag.HasLocalTemplate(filter)))
             {
                 __result = true;
-                
             }
-        }
-        catch (Exception exception)
-        {
-                    }
-    }
-}
-
-/// <summary>放置的权威侧：游戏为放置区域解析出的那个物品。</summary>
-internal sealed class Player_PlantItemLocalOnly_Patch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod()
-    {
-        var target = HarmonyLib.AccessTools.Method(typeof(Player), "PlantItemLocalOnly", new[] { typeof(Item), typeof(string) });
-        if (target == null)
-        {
-            throw new MissingMethodException("EFT.Player.PlantItemLocalOnly(Item, string)");
-        }
-        return target;
-    }
-
-    [PatchPrefix]
-    public static void Prefix(Item __0, string __1)
-    {
-        try
-        {
-            
-        }
-        catch (Exception exception)
-        {
-                    }
-    }
-}
-
-/// <summary>当放置点开始放置时触发：证明该交互已到达地图处理器。</summary>
-internal sealed class HandlerPlantAction_OnTriggerEvent_Patch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod()
-    {
-        var target = typeof(EFT.GameTriggers.HandlerPlantAction)
-            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-            .FirstOrDefault(method => method.Name == "OnTriggerEvent");
-        if (target == null)
-        {
-            throw new MissingMethodException("EFT.GameTriggers.HandlerPlantAction.OnTriggerEvent(TriggerEvent)");
-        }
-        return target;
-    }
-
-    [PatchPrefix]
-    public static void Prefix(EFT.GameTriggers.HandlerPlantAction __instance)
-    {
-        
-    }
-}
-
-/// <summary>在需求闸门运行时触发，好让「哪个闸门回答 no」出现在日志里。</summary>
-internal sealed class HandlerRequirementsWithFailedTrigger_OnInputTrigger_Patch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod()
-    {
-        var target = typeof(EFT.GameTriggers.HandlerRequirementsWithFailedTrigger)
-            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-            .FirstOrDefault(method => method.Name == "OnInputTrigger");
-        if (target == null)
-        {
-            throw new MissingMethodException("EFT.GameTriggers.HandlerRequirementsWithFailedTrigger.OnInputTrigger(TriggerEvent)");
-        }
-        return target;
-    }
-
-    [PatchPrefix]
-    public static void Prefix(EFT.GameTriggers.HandlerRequirementsWithFailedTrigger __instance)
-    {
-        try
-        {
-            
-        }
-        catch (Exception exception)
-        {
-                    }
-    }
-}
-
-/// <summary>普通的需求闸门（没有失败输出）：同样的问题，同样的日志。</summary>
-internal sealed class HandlerRequirements_OnInputTrigger_Patch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod()
-    {
-        var target = typeof(EFT.GameTriggers.HandlerRequirements)
-            .GetMethods(BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)
-            .FirstOrDefault(method => method.Name == "OnInputTrigger");
-        if (target == null)
-        {
-            throw new MissingMethodException("EFT.GameTriggers.HandlerRequirements.OnInputTrigger(TriggerEvent)");
-        }
-        return target;
-    }
-
-    [PatchPrefix]
-    public static void Prefix(EFT.GameTriggers.HandlerRequirements __instance)
-    {
-        try
-        {
-            
         }
         catch (Exception exception)
         {

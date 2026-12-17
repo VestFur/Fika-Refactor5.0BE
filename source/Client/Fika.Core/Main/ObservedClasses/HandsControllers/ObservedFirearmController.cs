@@ -221,7 +221,17 @@ public sealed class ObservedFirearmController : FirearmController
     public override void Destroy()
     {
         _pendingFireMode = null;
-        global::Fika.Core.Main.Utils.NativeBaseCalls.Call9(this);
+        try
+        {
+            global::Fika.Core.Main.Utils.NativeBaseCalls.Call9(this);
+        }
+        catch (Exception ex)
+        {
+            // 物品重同步、撤离收尾或世界销毁时，被观察武器的 Animator 可能已经先被销毁，
+            // 原生 Destroy 会在 SetBoltCatch -> Animator.SetBool 上抛空引用。这里和本地
+            // FikaClientFirearmController.Destroy 一样降级为一条日志，避免中断后续收尾。
+            FikaGlobals.LogWarning("[Destroy] the observed firearm controller's base Destroy threw while the world was being torn down (the animator is most likely already gone): " + ex.GetType().Name, "Destroy");
+        }
     }
 
     public override void ReloadMag(Magazine magazine, ItemAddress itemAddress, Callback callback)
@@ -1008,5 +1018,4 @@ public sealed class ObservedFirearmController : FirearmController
         }
     }
 }
-
 
