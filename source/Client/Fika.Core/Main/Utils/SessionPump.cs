@@ -1,5 +1,7 @@
 using System;
 using System.Collections;
+using Comfort.Common;
+using EFT.UI;
 using Fika.Core.Main.GameMode;
 
 namespace Fika.Core.Main.Utils;
@@ -65,7 +67,37 @@ internal static class SessionPump
         
         // 与世界绑定：此序列驱动一次 raid，因此必须在这次 raid 的世界
         // 被销毁的那一刻停止它（analysis/transit-crash-unload，见 FikaRoutinePump.StopWorldBound）。
-        game._sessionRoutine = FikaRoutinePump.Instance.StartWorldBound(Sequence(game, runCallback), "SessionRun");
+        game._sessionRoutine = FikaRoutinePump.Instance.StartWorldBound(Sequence(game, runCallback), "SessionRun",
+            false, null, OnSessionFailed);
+    }
+
+    /// <summary>
+    /// CountdownScreen 等启动步骤运行在 SessionRun 例程里；FikaRoutinePump 捕获异常后
+    /// 只会停止例程，不会自动回到 CreateFikaGame 的 catch。没有这个回调时，一次
+    /// WaitForHostInit 超时/断线会让例程静默结束，加载界面继续停住。这里复用
+    /// CreateFikaGame 失败时的同一套收尾，确保玩家能回到主菜单并看到错误提示。
+    /// </summary>
+    private static void OnSessionFailed(Exception exception)
+    {
+        try
+        {
+            FikaRaidGate.Disarm("the Fika session start failed");
+            FikaBackendUtils.MarkJoinFailed(exception.Message, exception);
+            Fika.Core.Networking.NetManagerUtils.AbortFailedJoin(FikaBackendUtils.IsServer,
+                "raid start failed: " + exception.Message);
+            try
+            {
+                Singleton<PreloaderUI>.Instance.ShowErrorScreen("FIKA RAID START FAILED",
+                    exception.Message + "\n\nSee BepInEx/LogOutput.log for the full stack trace.");
+            }
+            catch (Exception)
+            {
+            }
+            FikaGlobals.LogError("SessionPump.SessionRun failed: " + exception, "OnSessionFailed");
+        }
+        catch (Exception)
+        {
+        }
     }
 
     /// <summary>

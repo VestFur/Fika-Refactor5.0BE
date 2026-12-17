@@ -1984,7 +1984,7 @@ public class FikaPlayer : LocalPlayer
         ActiveHealthController.UnpauseAllEffects();
     }
 
-    public void HandleCallbackFromServer(OperationCallbackPacket operationCallbackPacket)
+    public bool HandleCallbackFromServer(OperationCallbackPacket operationCallbackPacket)
     {
         if (OperationCallbacks.TryGetValue(operationCallbackPacket.CallbackId, out var callback))
         {
@@ -1994,11 +1994,12 @@ public class FikaPlayer : LocalPlayer
             }
             ServerOperationStatus status = new(operationCallbackPacket.Status, operationCallbackPacket.Error);
             callback(status);
+            return true;
         }
-        else
-        {
-            FikaGlobals.LogError($"Could not find CallbackId: {operationCallbackPacket.CallbackId}!");
-        }
+
+        // 回执迟到或没有被当前 handler 接住：由 FikaClient 统一记录，并把它
+        // 当作“库存状态未知”的恢复信号，而不是只写一行错误日志后丢掉。
+        return false;
     }
 
     public override void ApplyExplosionDamageToArmor(Il2CppSystem.Collections.Generic.Dictionary<ExplosionDamageInfo, float> armorDamage, DamageInfo damageInfo)

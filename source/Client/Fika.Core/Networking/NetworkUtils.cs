@@ -9,6 +9,9 @@ namespace Fika.Core.Networking;
 
 public static class NetworkUtils
 {
+    [ThreadStatic]
+    private static byte[] _compressBuffer;
+
     public static IBitReaderStream EventDataReader { get; private set; } = new BitReaderStream(new byte[16_384]);
     public static IBitWriterStream EventDataWriter { get; private set; } = new BitWriterStream(new byte[10_000]);
 
@@ -25,8 +28,14 @@ public static class NetworkUtils
     /// <returns>压缩后的字节数组</returns>
     public static ReadOnlySpan<byte> CompressBytes(byte[] input)
     {
-        var buffer = new byte[LZ4Codec.MaximumOutputSize(input.Length)];
-        var encoded = LZ4Codec.Encode(input, 0, input.Length, buffer, 0, buffer.Length, LZ4Level.L04_HC);
+        var maxSize = LZ4Codec.MaximumOutputSize(input.Length);
+        var buffer = _compressBuffer;
+        if (buffer == null || buffer.Length < maxSize)
+        {
+            buffer = new byte[maxSize];
+            _compressBuffer = buffer;
+        }
+        var encoded = LZ4Codec.Encode(input, 0, input.Length, buffer, 0, maxSize, LZ4Level.L00_FAST);
 
         return buffer.AsSpan(0, encoded);
     }

@@ -294,166 +294,17 @@ internal sealed class FinalMissionClientTickGuardPatch : ModulePatch
 //
 // 本轮的反馈是"破冰船键盘在客机上无法使用"。游戏自己的提交守卫在任何 Fika 报文
 // 出现之前，就用 "Tried to enter code on location without passcodes" 拒绝这样的密码，
-// 因此主机永远不知道这次尝试，门也永远不会打开，尽管主机知道那个密码。下面三个
-// 补丁都不过滤、不移动、也不替换任何本机交互：
-//   * PasscodeMenuDiagPatch   postfix，只读   - PasscodeTerminal 的交互菜单（offered/empty）；
-//   * PasscodePanelShowDiagPatch prefix，void    - 本机上的本机密码面板被打开；
-//   * PasscodeSubmitRelayPatch postfix，ref __result - 游戏拒绝的密码会经由本机事件路径所用的
-//     那个报文交给主机。仅在客户端上、仅在已绑定的 Fika raid 内，且仅在该主机
-//     至少应答过本客户端一次之后；当 KeypadDiag.RepairEnabled=false 时它永不动作。
+// 因此主机永远不知道这次尝试，门也永远不会打开，尽管主机知道那个密码。
+// PasscodeSubmitRelayPatch 的 postfix 不过滤、不移动、也不替换任何本机交互：
+// 它把游戏拒绝的密码经由本机事件路径所用的那个报文交给主机。仅在客户端上、
+// 仅在已绑定的 Fika raid 内，且仅在该主机至少应答过本客户端一次之后；
+// 当 KeypadDiag.RepairEnabled=false 时它永不动作。
 // =============================================================================================================
-
-/// <summary>键盘各行的共用文本：门、控制器种类，以及守卫据以判断的两个状态。</summary>
-internal static class PasscodeText
-{
-    internal static string Door(PasscodeTerminal terminal)
-    {
-        try
-        {
-            return terminal == null ? "-" : (terminal.PasscodeId ?? "-") + "#" + terminal.NetId;
-        }
-        catch (System.Exception)
-        {
-            return "?";
-        }
-    }
-
-    internal static string Controller(ClientPasscodeController controller)
-    {
-        try
-        {
-            if (controller == null) return "none";
-            if (controller.TryCast<ClientNetworkPasscodeController>() != null) return "network";
-            if (controller.TryCast<ClientLocalPasscodeController>() != null) return "local";
-            return "client";
-        }
-        catch (System.Exception)
-        {
-            return "?";
-        }
-    }
-
-    /// <summary>该控制器所在位置携带多少个密码条目（null = 完全没有）。</summary>
-    internal static string Settings(ClientPasscodeController controller)
-    {
-        try
-        {
-            var entries = controller?._passcodeLocationSettings?.Entries;
-            return entries == null ? "null" : entries.Length.ToString();
-        }
-        catch (System.Exception)
-        {
-            return "?";
-        }
-    }
-
-    internal static string Terminals(ClientPasscodeController controller)
-    {
-        try
-        {
-            return controller?._passcodeTerminals == null ? "-" : controller._passcodeTerminals.Count.ToString();
-        }
-        catch (System.Exception)
-        {
-            return "?";
-        }
-    }
-}
-
-/// <summary>
-/// 某个键盘的本机交互菜单：一个只读取本机调度器所返回状态的 postfix。
-/// 关于动作、它们的顺序或它们的委托，没有任何东西被触碰 —— 本机的菜单
-/// 不会因为这个补丁而改变，它只是给它命名。"result=empty" 这一行证明了反馈中所说的
-/// "这里键盘没有提供交互"，而 "result=offered" 则排除了菜单是原因。
-/// </summary>
-internal sealed class PasscodeMenuDiagPatch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod()
-    {
-        var methods = typeof(InteractionContextHelper).GetMethods(
-            BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic);
-        for (var i = 0; i < methods.Length; i++)
-        {
-            var method = methods[i];
-            if (method.Name != nameof(InteractionContextHelper.GetAvailableActions)) continue;
-            var parameters = method.GetParameters();
-            if (parameters.Length != 2) continue;
-            if (parameters[1].ParameterType != typeof(PasscodeTerminal)) continue;
-            return method;
-        }
-
-        throw new System.MissingMethodException(
-            "EFT.InteractionContextHelper.GetAvailableActions(GamePlayerOwner, PasscodeTerminal)");
-    }
-
-    [PatchPostfix]
-    public static void Postfix(AvailableInteractionState __result, PasscodeTerminal __1)
-    {
-        try
-        {
-            var actions = __result?.Actions;
-            var names = new System.Text.StringBuilder();
-            var count = 0;
-            names.Append('[');
-            if (actions != null)
-            {
-                for (var i = 0; i < actions.Count; i++)
-                {
-                    var action = actions[i];
-                    if (action == null) continue;
-                    if (count > 0) names.Append(',');
-                    names.Append(string.IsNullOrEmpty(action.Name) ? "<unnamed>" : action.Name);
-                    count++;
-                }
-            }
-
-            names.Append(']');
-            
-        }
-        catch (System.Exception)
-        {
-        }
-    }
-}
-
-/// <summary>
-/// 本机的本机键盘界面：它的 Show 正是 PasscodeTerminal 的交互动作所调用的东西，
-/// 因此这里的一行就回答了"本次反馈中的输入界面是否在本机打开过，用的是
-/// 哪个控制器"。void prefix 无法跳过或改变这次调用。
-/// </summary>
-internal sealed class PasscodePanelShowDiagPatch : ModulePatch
-{
-    protected override MethodBase GetTargetMethod()
-    {
-        var target = typeof(PasscodeInputPanel).GetMethod(nameof(PasscodeInputPanel.Show),
-            BindingFlags.Instance | BindingFlags.Public, null,
-            new[] { typeof(Player), typeof(PasscodeTerminal), typeof(ClientPasscodeController) }, null);
-        if (target == null)
-        {
-            throw new System.MissingMethodException(
-                "EFT.UI.PasscodeInputPanel.Show(Player, PasscodeTerminal, ClientPasscodeController)");
-        }
-
-        return target;
-    }
-
-    [PatchPrefix]
-    public static void Prefix(Player __0, PasscodeTerminal __1, ClientPasscodeController __2)
-    {
-        try
-        {
-            
-        }
-        catch (System.Exception)
-        {
-        }
-    }
-}
 
 /// <summary>
 /// 两个本机控制器（本地那一个，以及 Fika 在客户端上安装的网络那一个）的共用入口，
-/// 也是把"游戏处理了这个密码"与"游戏拒绝了它"区分开的唯一地方。prefix 点出
-/// 守卫据以判断的状态；postfix —— 仅在游戏拒绝了某个密码时、仅在已绑定
+/// 也是把"游戏处理了这个密码"与"游戏拒绝了它"区分开的唯一地方。
+/// postfix —— 仅在游戏拒绝了某个密码时、仅在已绑定
 /// Fika raid 且其主机至少应答过本机一次的客户端上 —— 会把那个密码发给主机，并把这次尝试
 /// 报为已处理：与本机网络路径相同的契约（面板等待主机的应答，
 /// 并在应答到达时播放它的动画）。在该情形之外，不做任何改变。
@@ -474,18 +325,6 @@ internal sealed class PasscodeSubmitRelayPatch : ModulePatch
         return target;
     }
 
-    [PatchPrefix]
-    public static void Prefix(ClientPasscodeController __instance, PasscodeTerminal terminal, string passcode)
-    {
-        try
-        {
-            
-        }
-        catch (System.Exception)
-        {
-        }
-    }
-
     [PatchPostfix]
     public static void Postfix(ClientPasscodeController __instance, Player player, PasscodeTerminal terminal,
         string passcode, ref bool __result)
@@ -500,9 +339,6 @@ internal sealed class PasscodeSubmitRelayPatch : ModulePatch
                 // 重复同样的本机检查，并把它宣告给每个 peer。Fika 只是传输这个事实，并不对它做判断。
                 if (KeypadCodeSync.MatchesLocal(__instance, terminal?.PasscodeId, passcode))
                 {
-                    var detail = "door=" + PasscodeText.Door(terminal) + " input=" + (passcode?.Length ?? 0)
-                        + " chars controller=" + PasscodeText.Controller(__instance)
-                        + " settings=" + PasscodeText.Settings(__instance) + " terminals=" + PasscodeText.Terminals(__instance);
                     if (FikaBackendUtils.IsClient)
                     {
                         var synced = RaidInteractionSync.TrySyncLocalSuccess(player, terminal, passcode, out var syncReason);

@@ -1,89 +1,86 @@
-// © 2026 Lacyway All Rights Reserved
-
 using System.Threading.Tasks;
-using Comfort.Common;
 using EFT;
 using Fika.Core.Main.Players;
 using Fika.Core.Networking;
+using Fika.Core.Networking.LiteNetLib.Utils;
 using Fika.Core.Networking.Packets.Player;
+using Il2CppInterop.Runtime.Injection;
+using UnityEngine;
 
 namespace Fika.Core.Main.PacketHandlers;
 
 public sealed class BotPacketSender : MonoBehaviour, IPacketSender
 {
-    public BotPacketSender(System.IntPtr pointer) : base(pointer) { }
+	private FikaPlayer _player;
 
+	private bool _sendPackets;
 
-    public BotPacketSender() : this(Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorPointer<BotPacketSender>())
-    {
-        Il2CppInterop.Runtime.Injection.ClassInjector.DerivedConstructorBody(this);
-    }
+	private int _animHash;
 
-    public bool SendState { get; set; }
-    public IFikaNetworkManager NetworkManager { get; set; }
+	public bool SendState { get; set; }
 
-    private FikaPlayer _player;
-    private bool _sendPackets;
-    private int _animHash;
-    private bool IsMoving
-    {
-        get
-        {
-            return _player.MovementContext.PlayerAnimator.Animator.GetBool(_animHash);
-        }
-    }
+	public IFikaNetworkManager NetworkManager { get; set; }
 
-    public static Task<BotPacketSender> Create(FikaBot bot)
-    {
-        var sender = bot.gameObject.AddComponent<BotPacketSender>();
-        sender._player = bot;
-        sender.NetworkManager = FikaSingleton<FikaServer>.Instance;
-        sender._animHash = PlayerAnimator.INERT_PARAM_HASH;
-        sender.SendState = true;
-        return Task.FromResult(sender);
-    }
+	private bool IsMoving => _player.MovementContext.PlayerAnimator.Animator.GetBool(_animHash);
 
-    public void Init()
-    {
+	public BotPacketSender(nint pointer)
+		: base(pointer)
+	{
+	}
 
-    }
+	public BotPacketSender()
+		: this(ClassInjector.DerivedConstructorPointer<BotPacketSender>())
+	{
+		ClassInjector.DerivedConstructorBody(this);
+	}
 
-    public void OnEnable()
-    {
-        _sendPackets = true;
-    }
+	public static Task<BotPacketSender> Create(FikaBot bot)
+	{
+		BotPacketSender botPacketSender = bot.gameObject.AddComponent<BotPacketSender>();
+		botPacketSender._player = bot;
+		botPacketSender.NetworkManager = FikaSingleton<FikaServer>.Instance;
+		botPacketSender._animHash = PlayerAnimator.INERT_PARAM_HASH;
+		botPacketSender.SendState = true;
+		return Task.FromResult(botPacketSender);
+	}
 
-    public void OnDisable()
-    {
-        _sendPackets = false;
-    }
+	public void Init()
+	{
+	}
 
-    public void SendPlayerState()
-    {
-        if (!_sendPackets)
-        {
-            return;
-        }
+	public void OnEnable()
+	{
+		_sendPackets = true;
+	}
 
-        var state = new PlayerStateData(_player, IsMoving);
-        NetworkManager.SendPlayerState(ref state);
-    }
+	public void OnDisable()
+	{
+		_sendPackets = false;
+	}
 
-    public bool WriteState(NetDataWriter writer)
-    {
-        if (!_sendPackets)
-        {
-            return false;
-        }
+	public void SendPlayerState()
+	{
+		if (_sendPackets)
+		{
+			PlayerStateData packet = new PlayerStateData(_player, IsMoving);
+			NetworkManager.SendPlayerState(ref packet);
+		}
+	}
 
-        var state = new PlayerStateData(_player, IsMoving);
-        writer.PutUnmanaged(state);
-        return true;
-    }
+	public bool WriteState(NetDataWriter writer)
+	{
+		if (!_sendPackets)
+		{
+			return false;
+		}
+		PlayerStateData value = new PlayerStateData(_player, IsMoving);
+		writer.PutUnmanaged(value);
+		return true;
+	}
 
-    public void DestroyThis()
-    {
-        NetworkManager = null;
-        Destroy(this);
-    }
+	public void DestroyThis()
+	{
+		NetworkManager = null;
+		Object.Destroy(this);
+	}
 }

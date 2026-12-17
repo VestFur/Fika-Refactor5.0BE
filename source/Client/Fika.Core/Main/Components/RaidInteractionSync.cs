@@ -258,6 +258,10 @@ internal static class RaidInteractionSync
         // BJ（analysis/terminal-rauf-card）：终端的哨戒通行台账也属于刚结束的
         // 那个世界——第二次 raid 必须写自己的日志行。
         FikaSentryAccess.Reset();
+        // BK（analysis/icebreaker-blackdivision）：botEvent 上报的主机去重与日志同样
+        // 每局一份——换图或重连后不得继承上一局的已处理集合。
+        FikaBotEventRelay.Reset();
+        FikaRallyGate.Reset();
     }
 
     /// <summary>
@@ -306,6 +310,7 @@ internal static class RaidInteractionSync
     internal static void Tick()
     {
         if (World == null) return;
+        FikaRallyGate.Tick(World);
         // BU（analysis/icebreaker-keypad-3）：本 raid 的密码表，由游戏在主机上生成，并在每台
         // 客机上原生应用。它先于 ConfigureControllers 运行，这样收到码表的客机在该方法
         // 做替换决策时，已经持有自己的原生本地控制器。

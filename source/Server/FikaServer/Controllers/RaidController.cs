@@ -52,8 +52,9 @@ public class RaidController(MatchService matchService, HeadlessHelper headlessHe
         }
 
         var hostUsername = request.HostUsername;
+        var isHeadless = headlessHelper.IsHeadlessClient(request.ServerId);
 
-        if (headlessHelper.IsHeadlessClient(request.ServerId))
+        if (isHeadless)
         {
             hostUsername = headlessHelper.GetHeadlessNickname(request.ServerId);
         }
@@ -61,39 +62,36 @@ public class RaidController(MatchService matchService, HeadlessHelper headlessHe
         var requesterName = headlessHelper.GetRequesterUsername(request.ServerId)
             ?? hostUsername;
 
-        // 对局已经公布。一个断开的通知
-        // 订阅者或不可用的 webhook 不得把一次成功的创建
-        // 变成 HTTP 失败:否则主机会以为创建失败,而服务器
-        // 却保留了它的房间,以及(对 Headless 而言)它的预留。
-        try
+        // 对局已经公布。一个断开的通知订阅者或不可用的 webhook 不得把
+        // 一次成功的创建变成 HTTP 失败，也不应拖住建房响应：通知在后台
+        // 广播并记录失败，webhook 交给有界后台队列。
+        var location = request.Settings!.Location!;
+        _ = BroadcastCreatedRaidAsync(request.ServerId, new StartRaidNotification
         {
-            await notificationWebSocket.BroadcastAsync(new StartRaidNotification
-            {
-                Nickname = hostUsername,
-                Location = request.Settings!.Location!,
-                IsHeadlessRaid = headlessHelper.IsHeadlessClient(request.ServerId),
-                HeadlessRequesterName = requesterName,
-                RaidTime = request.Time
-            });
-        }
-        catch (Exception exception)
-        {
-            logger.Error($"Failed to broadcast created raid {request.ServerId}", exception);
-        }
-
-        try
-        {
-            await webhookService.SendWebhookMessage($"{requesterName} has started a {request.Side} raid on {request.Settings!.Location!.ToLower().ToFikaLocation()}.");
-        }
-        catch (Exception exception)
-        {
-            logger.Error($"Failed to send created-raid webhook for {request.ServerId}", exception);
-        }
+            Nickname = hostUsername,
+            Location = location,
+            IsHeadlessRaid = isHeadless,
+            HeadlessRequesterName = requesterName,
+            RaidTime = request.Time
+        });
+        webhookService.QueueWebhookMessage($"{requesterName} has started a {request.Side} raid on {location.ToLower().ToFikaLocation()}.");
 
         return new FikaRaidCreateResponse
         {
             Success = true
         };
+    }
+
+    private async Task BroadcastCreatedRaidAsync(MongoId serverId, StartRaidNotification notification)
+    {
+        try
+        {
+            await notificationWebSocket.BroadcastAsync(notification);
+        }
+        catch (Exception exception)
+        {
+            logger.Error($"Failed to broadcast created raid {serverId}", exception);
+        }
     }
 
     /// <summary>
@@ -140,7 +138,7 @@ public class RaidController(MatchService matchService, HeadlessHelper headlessHe
     /// 处理 /fika/raid/leave
     /// </summary>
     /// <param name="request"></param>
-    public async Task HandleRaidLeave(FikaRaidLeaveRequestData request, MongoId sessionId)
+    public Task HandleRaidLeave(FikaRaidLeaveRequestData request, MongoId sessionId)
     {
         if (request.ServerId == request.ProfileId)
         {
@@ -149,21 +147,24 @@ public class RaidController(MatchService matchService, HeadlessHelper headlessHe
             if (!string.Equals(request.ServerId, sessionId.ToString(), StringComparison.OrdinalIgnoreCase))
             {
                 logger.Warning($"Rejected host raid leave for {request.ServerId} from session {sessionId}");
-                return;
+                return Task.CompletedTask;
             }
 
-            await matchService.EndMatch(request.ServerId, Models.Enums.EFikaMatchEndSessionMessage.HostShutdown);
-            return;
+            // 立即关闭准入并在后台完成保险结算/保存；HTTP 响应不再等待
+            // 最长 30 秒的结算。返回后新请求会看到 IsEnding 并被拒绝。
+            matchService.BeginEndMatch(request.ServerId, Models.Enums.EFikaMatchEndSessionMessage.HostShutdown);
+            return Task.CompletedTask;
         }
 
         // 访客可以离开自己的槽位,但不能移除另一个 profile。
         if (!string.Equals(request.ProfileId, sessionId.ToString(), StringComparison.OrdinalIgnoreCase))
         {
             logger.Warning($"Rejected raid leave for profile {request.ProfileId} from session {sessionId}");
-            return;
+            return Task.CompletedTask;
         }
 
         matchService.RemovePlayerFromMatch(request.ServerId, request.ProfileId);
+        return Task.CompletedTask;
     }
 
     /// <summary>

@@ -1,29 +1,20 @@
-using EFT.InventoryLogic;
 using System.Reflection;
-using Comfort.Common;
+using EFT.InventoryLogic;
 using Fika.Core.Main.GameMode;
 using SPTushonka.Reflection.Patching;
 
 namespace Fika.Core.Main.Patches;
 
-/// <summary>
-/// 用于帮助我们在一场战局中跟踪已投出的手雷，以统计击杀进度
-/// </summary>
 public class GrenadeFactory_Init_Patch : ModulePatch
 {
-    protected override MethodBase GetTargetMethod()
-    {
-        return typeof(GrenadeFactory)
-            .GetMethod(nameof(GrenadeFactory.Create));
-    }
+	protected override MethodBase GetTargetMethod()
+	{
+		return typeof(GrenadeFactory).GetMethod("Create");
+	}
 
-    [PatchPostfix]
-    public static void Postfix(ThrowWeap item)
-    {
-        var fikaGame = FikaSingleton<IFikaGame>.Instance;
-        if (fikaGame != null)
-        {
-            fikaGame.GameController.ThrownGrenades.Add(item);
-        }
-    }
+	[PatchPostfix]
+	public static void Postfix(ThrowWeap item)
+	{
+		FikaSingleton<IFikaGame>.Instance?.GameController.ThrownGrenades.Add(item);
+	}
 }

@@ -20,9 +20,4 @@ internal class FikaPing : MonoBehaviour
     {
         _image = GetComponent<Image>();
     }
-
-    private void Update()
-    {
-
-    }
 }

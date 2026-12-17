@@ -1,91 +1,97 @@
-using Comfort.Common;
+using System;
 using EFT;
-using EFT.AssetsManager;
 using EFT.Communications;
+using Fika.Core.Main.Components;
 using Fika.Core.Main.GameMode;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
+using Fika.Core.Networking.LiteNetLib.Utils;
 using Fika.Core.Networking.Pooling;
-using static Fika.Core.UI.FikaUIGlobals;
+using Fika.Core.UI;
 
 namespace Fika.Core.Networking.Packets.Generic.SubPackets;
 
-public sealed class ClientExtract : IPoolSubPacket
+public sealed class ClientExtract : IPoolSubPacket, IDisposable
 {
-    public int NetId;
+	public int NetId;
 
-    private ClientExtract() { }
+	private ClientExtract()
+	{
+	}
 
-    public static ClientExtract CreateInstance()
-    {
-        return new ClientExtract();
-    }
+	public static ClientExtract CreateInstance()
+	{
+		return new ClientExtract();
+	}
 
-    public static ClientExtract FromValue(int netId)
-    {
-        var packet = GenericSubPacketPoolManager.Instance.GetPacket<ClientExtract>(EGenericSubPacketType.ClientExtract);
-        packet.NetId = netId;
-        return packet;
-    }
+	public static ClientExtract FromValue(int netId)
+	{
+		ClientExtract packet = GenericSubPacketPoolManager.Instance.GetPacket<ClientExtract>(EGenericSubPacketType.ClientExtract);
+		packet.NetId = netId;
+		return packet;
+	}
 
-    public void Execute(FikaPlayer player = null)
-    {
-        var coopHandler = FikaSingleton<IFikaNetworkManager>.Instance.CoopHandler;
-        if (FikaBackendUtils.IsServer) Fika.Core.Main.Components.FikaFinalMissionDirector.PlayerExtracted(NetId);
-        if (coopHandler == null)
-        {
-            FikaGlobals.LogWarning("ClientExtract: CoopHandler was null! This is probably harmless.");
-            return;
-        }
+	public void Execute(FikaPlayer player = null)
+	{
+		CoopHandler coopHandler = FikaSingleton<IFikaNetworkManager>.Instance.CoopHandler;
+		if (FikaBackendUtils.IsServer)
+		{
+			FikaFinalMissionDirector.PlayerExtracted(NetId);
+		}
+		if (coopHandler == null)
+		{
+			FikaGlobals.LogWarning("ClientExtract: CoopHandler was null! This is probably harmless.", "Execute");
+		}
+		else
+		{
+			if (!coopHandler.Players.TryGetValue(NetId, out var value))
+			{
+				return;
+			}
+			if (FikaBackendUtils.IsServer)
+			{
+				RaidInteractionSync.OnDisconnected(value);
+			}
+			coopHandler.Players.Remove(NetId);
+			coopHandler.HumanPlayers.Remove(value);
+			if (!coopHandler.ExtractedPlayers.Contains(NetId))
+			{
+				coopHandler.ExtractedPlayers.Add(NetId);
+				IFikaGame instance = FikaSingleton<IFikaGame>.Instance;
+				if (instance != null)
+				{
+					instance.ExtractedPlayers.Add(NetId);
+					if (FikaBackendUtils.IsServer && instance.GameController is HostGameController hostGameController)
+					{
+						hostGameController.ClearHostAI(value);
+					}
+					if (FikaPlugin.Instance.Settings.ShowNotifications.Value)
+					{
+						string text = ((!string.IsNullOrEmpty(value.Profile.Info.MainProfileNickname)) ? value.Profile.Info.MainProfileNickname : value.Profile.Nickname);
+						FikaNotifications.DisplayMessageNotification(string.Format("F_Client_GroupMemberExtracted".Localized(), FikaUIGlobals.ColorizeText(FikaUIGlobals.EColor.GREEN, text)), ENotificationDurationType.Default, ENotificationIconType.EntryPoint);
+					}
+				}
+			}
+			if (value != null)
+			{
+				value.Dispose();
+				FikaPoolRelease.ReturnToPool(value.gameObject, "client-extract");
+			}
+		}
+	}
 
-        if (coopHandler.Players.TryGetValue(NetId, out var playerToApply))
-        {
-            if (FikaBackendUtils.IsServer) Fika.Core.Main.Components.RaidInteractionSync.OnDisconnected(playerToApply);
-            coopHandler.Players.Remove(NetId);
-            coopHandler.HumanPlayers.Remove(playerToApply);
-            if (!coopHandler.ExtractedPlayers.Contains(NetId))
-            {
-                coopHandler.ExtractedPlayers.Add(NetId);
-                var fikaGame = FikaSingleton<IFikaGame>.Instance;
-                if (fikaGame != null)
-                {
-                    fikaGame.ExtractedPlayers.Add(NetId);
-                    if (FikaBackendUtils.IsServer)
-                    {
-                        if (fikaGame.GameController is HostGameController hostGameController)
-                            hostGameController.ClearHostAI(playerToApply);
-                    }
+	public void Serialize(NetDataWriter writer)
+	{
+		writer.Put(NetId);
+	}
 
-                    if (FikaPlugin.Instance.Settings.ShowNotifications.Value)
-                    {
-                        var nickname = !string.IsNullOrEmpty(playerToApply.Profile.Info.MainProfileNickname) ? playerToApply.Profile.Info.MainProfileNickname : playerToApply.Profile.Nickname;
-                        FikaNotifications.DisplayMessageNotification(string.Format(LocaleUtils.GROUP_MEMBER_EXTRACTED.Localized(),
-                            ColorizeText(EColor.GREEN, nickname)),
-                        EFT.Communications.ENotificationDurationType.Default, EFT.Communications.ENotificationIconType.EntryPoint);
-                    }
-                }
-            }
+	public void Deserialize(NetDataReader reader)
+	{
+		NetId = reader.GetInt();
+	}
 
-            if (playerToApply != null)
-            {
-                playerToApply.Dispose();
-                AssetPoolObject.ReturnToPool(playerToApply.gameObject, true);
-            }
-        }
-    }
-
-    public void Serialize(NetDataWriter writer)
-    {
-        writer.Put(NetId);
-    }
-
-    public void Deserialize(NetDataReader reader)
-    {
-        NetId = reader.GetInt();
-    }
-
-    public void Dispose()
-    {
-        NetId = 0;
-    }
+	public void Dispose()
+	{
+		NetId = 0;
+	}
 }

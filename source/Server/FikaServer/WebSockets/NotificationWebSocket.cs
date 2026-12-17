@@ -1,4 +1,4 @@
-﻿using FikaServer.Models.Fika.WebSocket;
+using FikaServer.Models.Fika.WebSocket;
 using FikaServer.Services;
 using SPTarkov.Common.Models.Logging;
 using SPTarkov.DI.Annotations;
@@ -14,6 +14,7 @@ namespace FikaServer.WebSockets;
 [Injectable(InjectionType.Singleton)]
 public class NotificationWebSocket(JsonUtil jsonUtil, ISptLogger<NotificationWebSocket> logger, PresenceService fikaPresenceService) : IWebSocketConnectionHandler
 {
+    private static readonly TimeSpan SendTimeout = TimeSpan.FromSeconds(5);
     private ConcurrentDictionary<string, WebSocket> clientWebSockets = [];
 
     public string GetHookUrl()
@@ -112,31 +113,65 @@ public class NotificationWebSocket(JsonUtil jsonUtil, ISptLogger<NotificationWeb
             return;
         }
 
-        try
-        {
-            await ws.SendAsync(Encoding.UTF8.GetBytes(serialized), WebSocketMessageType.Text, true,
-                CancellationToken.None);
-        }
-        catch (Exception exception) when (exception is WebSocketException or ObjectDisposedException or
-            InvalidOperationException or OperationCanceledException)
-        {
-            // 过期的 socket 不得中断向其他所有
-            // 玩家的广播。只移除这一个确切的连接；可能已有重连
-            // 为同一会话安装了更新的 socket。
-            if (clientWebSockets.TryRemove(new KeyValuePair<string, WebSocket>(sessionID, ws)))
-            {
-                fikaPresenceService.RemovePlayerPresence(sessionID);
-            }
-
-            logger.Debug($"[{GetSocketId()}] Notification socket for {sessionID} was unavailable: {exception.Message}");
-        }
+        await SendSerializedAsync(sessionID, ws, Encoding.UTF8.GetBytes(serialized));
     }
 
     public async Task BroadcastAsync<T>(T message) where T : IFikaNotification
     {
-        foreach (var websocket in clientWebSockets)
+        // 同一条广播只序列化一次；每个连接并行发送且各自有界超时，
+        // 慢/断开的连接不会串行拖住其他玩家或调用方。
+        var serialized = jsonUtil.Serialize(message);
+        if (string.IsNullOrEmpty(serialized))
         {
-            await SendAsync(websocket.Key, message);
+            logger.Warning($"[{GetSocketId()}] Could not serialize notification for broadcast");
+            return;
+        }
+
+        var payload = Encoding.UTF8.GetBytes(serialized);
+        List<Task> sends = [];
+        foreach (var entry in clientWebSockets)
+        {
+            sends.Add(SendSerializedAsync(entry.Key, entry.Value, payload));
+        }
+
+        try
+        {
+            await Task.WhenAll(sends);
+        }
+        catch (Exception exception)
+        {
+            logger.Error($"[{GetSocketId()}] Broadcast failed", exception);
+        }
+    }
+
+    private async Task SendSerializedAsync(string sessionID, WebSocket ws, byte[] payload)
+    {
+        if (ws.State != WebSocketState.Open)
+        {
+            RemoveSocket(sessionID, ws);
+            return;
+        }
+
+        try
+        {
+            using var timeout = new CancellationTokenSource(SendTimeout);
+            await ws.SendAsync(payload, WebSocketMessageType.Text, true, timeout.Token);
+        }
+        catch (Exception exception) when (exception is WebSocketException or ObjectDisposedException or
+            InvalidOperationException or OperationCanceledException)
+        {
+            RemoveSocket(sessionID, ws);
+            logger.Debug($"[{GetSocketId()}] Notification socket for {sessionID} was unavailable: {exception.Message}");
+        }
+    }
+
+    private void RemoveSocket(string sessionID, WebSocket ws)
+    {
+        // 过期的 socket 不得中断向其他所有玩家的广播。只移除这一个
+        // 确切的连接；可能已有重连为同一会话安装了更新的 socket。
+        if (clientWebSockets.TryRemove(new KeyValuePair<string, WebSocket>(sessionID, ws)))
+        {
+            fikaPresenceService.RemovePlayerPresence(sessionID);
         }
     }
 }

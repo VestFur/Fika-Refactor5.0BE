@@ -139,6 +139,9 @@ internal static class WorldLifecycle
             var firstAid = BotFirstAidPending.ClearForWorldTeardown();
             var surgery = BotSurgeryPending.ClearForWorldTeardown();
             var timeouts = BotFirstAidTimeouts.ClearForWorldTeardown();
+            // AiThrottle 的静态表以 BotOwner 为键，跨局保留会拽住上一局 bot 的包装对象，
+            // 也可能把旧的累计相位带给复用的原生对象；这里随世界一起清空。
+            AiThrottle.Reset();
             var grenades = FikaGrenadeExplosion.ClearForWorldTeardown();
             var questSessions = ServerAutoStartQuests.ClearForWorldTeardown();
             // 转发控制器的同位置退出抑制表与它的掉线登记表都持有正在下线的那个世界的

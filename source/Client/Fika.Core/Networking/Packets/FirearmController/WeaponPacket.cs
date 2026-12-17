@@ -50,7 +50,10 @@ public sealed class WeaponPacket : INetReusable
 
     public void Flush()
     {
-        FirearmSubPacketPoolManager.Instance.ReturnPacket(Type, SubPacket);
+        if (SubPacket != null)
+        {
+            FirearmSubPacketPoolManager.Instance.ReturnPacket(Type, SubPacket);
+        }
         SubPacket = null;
         Type = default;
     }

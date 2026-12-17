@@ -335,6 +335,23 @@ public static class FikaRequestHandler
         return PostJson<RaidSettings, LobbyEntry[]>("/fika/location/raids", data);
     }
 
+    /// <summary>
+    /// 真正的异步版本：传输与 JSON 解码都在线程池上完成，调用方
+    /// （Unity 主线程）通过轮询返回的 <see cref="Task{TResult}"/> 取结果。
+    /// 请求体仍在调用线程上编码，与同步方法保持一致。
+    /// </summary>
+    public static Task<LobbyEntry[]> LocationRaidsAsync(RaidSettings data, CancellationToken cancellationToken = default)
+    {
+        var payload = EncodeBody(data);
+        return Task.Run(async () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = await _httpClient.PostAsync("/fika/location/raids", payload).ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return DecodeBody<LobbyEntry[]>(response);
+        }, cancellationToken);
+    }
+
     public static Dictionary<string, string> AvailableReceivers(AvailableReceiversRequest data)
     {
         return PostJson<AvailableReceiversRequest, Dictionary<string, string>>("/fika/senditem/availablereceivers", data);
@@ -378,6 +395,22 @@ public static class FikaRequestHandler
     public static FikaPlayerPresence[] GetPlayerPresences()
     {
         return GetJson<FikaPlayerPresence[]>("/fika/presence/get");
+    }
+
+    /// <summary>
+    /// 真正的异步版本：传输与 JSON 解码都在线程池上完成，调用方
+    /// （Unity 主线程）通过轮询返回的 <see cref="Task{TResult}"/> 取结果。
+    /// 同步方法保留给其余调用者，避免影响范围外代码。
+    /// </summary>
+    public static Task<FikaPlayerPresence[]> GetPlayerPresencesAsync(CancellationToken cancellationToken = default)
+    {
+        return Task.Run(async () =>
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var response = await _httpClient.GetAsync("/fika/presence/get").ConfigureAwait(false);
+            cancellationToken.ThrowIfCancellationRequested();
+            return DecodeBody<FikaPlayerPresence[]>(response);
+        }, cancellationToken);
     }
 
     public static void SetPresence(FikaSetPresence data)

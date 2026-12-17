@@ -54,7 +54,10 @@ public sealed class GenericPacket : INetReusable
 
     public void Flush()
     {
-        GenericSubPacketPoolManager.Instance.ReturnPacket(Type, SubPacket);
+        if (SubPacket != null)
+        {
+            GenericSubPacketPoolManager.Instance.ReturnPacket(Type, SubPacket);
+        }
         SubPacket = null;
         Type = default;
     }

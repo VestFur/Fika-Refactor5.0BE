@@ -495,7 +495,9 @@ public sealed class TarkovApplication_LocalGameCreator_Patch : ModulePatch
 
         attempts = 0;
         var locationCeiling = LoadSyncGate.ClientCeilingSeconds(FikaBackendUtils.IsTransit);
-        var silentSeconds = 0;
+        var lastResponseAt = UnityEngine.Time.realtimeSinceStartup;
+        var silentSeconds = 0f;
+        float nextSilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
         var lastResponseCount = client.HostResponseCount;
         var reportedAt = 0;
 
@@ -505,7 +507,7 @@ public sealed class TarkovApplication_LocalGameCreator_Patch : ModulePatch
                 + " hostReceivedLocation=" + client.HostReceivedLocation + " hostLoaded=" + client.HostLoaded
                 + " hostReady=" + client.HostReady + ", transport="
                 + (client.ServerConnection == null ? "no peer" : client.ServerConnection.ConnectionState.ToString())
-                + " silentFor=" + silentSeconds + "s, ceiling=" + locationCeiling + "s, "
+                + " silentFor=" + silentSeconds.ToString("0") + "s, ceiling=" + locationCeiling + "s, "
                 + LoadSync.DescribePeerTraffic() + ", " + DescribeLocalProgress()
                 + " (" + LoadSync.DescribeScreen() + ")";
         }
@@ -544,22 +546,21 @@ public sealed class TarkovApplication_LocalGameCreator_Patch : ModulePatch
             if (client.HostResponseCount != lastResponseCount)
             {
                 lastResponseCount = client.HostResponseCount;
-                silentSeconds = 0;
+                lastResponseAt = UnityEngine.Time.realtimeSinceStartup;
+                nextSilentWarnSeconds = LoadSyncGate.ClientSilentWarnSeconds;
             }
-            else
-            {
-                silentSeconds++;
-            }
+            silentSeconds = UnityEngine.Time.realtimeSinceStartup - lastResponseAt;
 
             if (attempts >= reportedAt)
             {
                 reportedAt = attempts + 5;
             }
 
-            if (silentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && silentSeconds % 15 == 0)
+            if (silentSeconds >= LoadSyncGate.ClientSilentWarnSeconds && silentSeconds >= nextSilentWarnSeconds)
             {
+                nextSilentWarnSeconds = silentSeconds + 15f;
                 LoadSync.Warn("WaitForServerToReceiveLocation", DescribeLocationWait()
-                    + " => no application-level response for " + silentSeconds + "s while the transport is "
+                    + " => no application-level response for " + silentSeconds.ToString("0") + "s while the transport is "
                     + (client.ServerConnection?.ConnectionState.ToString() ?? "gone")
                     + ": the host's main thread is most likely loading its own copy of the raid; the wait continues until "
                     + locationCeiling + "s");

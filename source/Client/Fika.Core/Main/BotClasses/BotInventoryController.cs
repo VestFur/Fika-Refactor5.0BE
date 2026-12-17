@@ -127,15 +127,39 @@ public sealed class BotInventoryController : BaseInventoryController
     {
         var handler = _botInventoryOperationHandlerPool.Get();
         handler.Set(this, operation, callback);
+        bool canExecute;
         try
         {
-            if (CanExecute(operation))
+            canExecute = CanExecute(operation);
+        }
+        catch (System.Exception exception)
+        {
+            FailBotOperation(handler, operation, exception);
+            return;
+        }
+        if (!canExecute)
+        {
+            try
             {
-                handler.Operation.Execute((Callback)handler.HandleResult);
-                return;
+                try
+                {
+                    handler.Operation.Dispose();
+                }
+                catch
+                {
+                    // Dispose 抛出的异常不值得覆盖后续的失败回调。
+                }
+                handler.Callback?.Fail($"Can't execute {handler.Operation}", 1);
             }
-            handler.Operation.Dispose();
-            handler.Callback?.Fail($"Can't execute {handler.Operation}", 1);
+            finally
+            {
+                handler.CancelDispatch();
+            }
+            return;
+        }
+        try
+        {
+            handler.Operation.Execute(handler.HandleResultDelegate);
         }
         catch (System.Exception exception)
         {
@@ -143,19 +167,43 @@ public sealed class BotInventoryController : BaseInventoryController
             // Execute 抛出（PlantTripwireResult.Execute 对已脱离的手雷就会这样）。让
             // 回调失败可以保持 AI 记账完整，并阻止异常逃逸到
             // Fika.Core.TaskExtensions.Forget 变成日志风暴。
-            try
+            if (handler.Completed)
             {
-                handler.Operation.Dispose();
+                // 回调已在 Execute 内同步完成，不再重复回调。
+                try
+                {
+                    handler.Operation.Dispose();
+                }
+                catch
+                {
+                    // 二次 Dispose 不值得再引发一个异常。
+                }
+                handler.FinishDispatch();
+                return;
             }
-            catch
-            {
-                // 二次 Dispose 不值得再引发一个异常。
-            }
+            FailBotOperation(handler, operation, exception);
+            return;
+        }
+        handler.FinishDispatch();
+    }
+
+    private static void FailBotOperation(BotInventoryOperationHandler handler, EFT.InventoryLogic.Operations.AbstractOperation operation, System.Exception exception)
+    {
+        try
+        {
+            handler.Operation.Dispose();
+        }
+        catch
+        {
+            // 二次 Dispose 不值得再引发一个异常。
+        }
+        try
+        {
             handler.Callback?.Fail($"{operation?.GetType().Name} threw: {exception.Message}", 1);
         }
         finally
         {
-            _botInventoryOperationHandlerPool.ReturnHandler(handler);
+            handler.CancelDispatch();
         }
     }
 

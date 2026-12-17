@@ -46,6 +46,31 @@ public class MatchMakerUIScript : MonoBehaviour
     private int _dotCount;
     private GameObject _mmGameObject;
 
+    // [async] 大厅列表的请求现在在 ServerQuery/Update 里异步发起，
+    // 一次只允许一个请求在途；结果由 Update 在主线程轮询取回。
+    // 取消令牌与请求编号共同保证旧应答不会覆盖新请求。
+    private Task<LobbyEntry[]> _locationRaidsTask;
+    private CancellationTokenSource _locationRaidsCts;
+    private bool _locationRaidsInFlight;
+    private int _locationRaidsRequestId;
+
+    // [refresh] 当前行对应的名单标识。未变化时不销毁重建，只更新
+    // 文本与按钮状态；_matchRows 与 _matchesListObjects 一一对应。
+    private string _lastMatchesSignature;
+    private readonly List<MatchRow> _matchRows = [];
+
+    private sealed class MatchRow
+    {
+        internal GameObject Server;
+        internal TextMeshProUGUI PlayerText;
+        internal TextMeshProUGUI PlayerCountText;
+        internal Transform JoinButton;
+        internal Button Button;
+        internal Image Image;
+        internal bool InitialButtonEnabled;
+        internal Color InitialImageColor;
+    }
+
     private const float _dotInterval = 0.5f;
 
     internal DefaultUIButton AcceptButton;
@@ -59,6 +84,8 @@ public class MatchMakerUIScript : MonoBehaviour
             _stopQuery = false;
             if (_serverQueryRoutine == null)
             {
+                // 重新启用时恢复旧协程“立即查询一次”的行为。
+                _lastRefreshed = 0f;
                 _serverQueryRoutine = Fika.Core.Il2CppCoroutineExtensions.StartCoroutine(this, ServerQuery());
             }
         }
@@ -69,6 +96,7 @@ public class MatchMakerUIScript : MonoBehaviour
         FikaPlugin.HeadlessRequesterWebSocket?.Close();
         FikaPlugin.HeadlessRequesterWebSocket = null;
         _stopQuery = true;
+        CancelLocationRaidsRequest();
         if (_serverQueryRoutine != null)
         {
             StopCoroutine(_serverQueryRoutine);
@@ -81,12 +109,16 @@ public class MatchMakerUIScript : MonoBehaviour
     {
         _profileId = FikaBackendUtils.Profile.ProfileId;
         CreateMatchMakerUI();
+        _lastRefreshed = 0f;
         _serverQueryRoutine = Fika.Core.Il2CppCoroutineExtensions.StartCoroutine(this, ServerQuery());
         _started = true;
     }
 
     protected void Update()
     {
+        // 在主线程轮询在途的大厅列表请求；结果只在主线程写进 UI。
+        PollLocationRaids();
+
         if (_stopQuery && _serverQueryRoutine != null)
         {
             StopCoroutine(_serverQueryRoutine);
@@ -113,6 +145,7 @@ public class MatchMakerUIScript : MonoBehaviour
     private void DestroyThis()
     {
         _stopQuery = true;
+        CancelLocationRaidsRequest();
         if (_serverQueryRoutine != null)
         {
             StopCoroutine(_serverQueryRoutine);
@@ -127,6 +160,7 @@ public class MatchMakerUIScript : MonoBehaviour
     protected void OnDestroy()
     {
         _stopQuery = true;
+        CancelLocationRaidsRequest();
         if (_newBackButton != null)
         {
             Destroy(_newBackButton);
@@ -432,6 +466,7 @@ public class MatchMakerUIScript : MonoBehaviour
 
         if (enabled)
         {
+            CancelLocationRaidsRequest();
             if (_serverQueryRoutine != null)
             {
                 StopCoroutine(_serverQueryRoutine);
@@ -440,26 +475,141 @@ public class MatchMakerUIScript : MonoBehaviour
             return;
         }
 
+        // 加载结束后恢复旧协程“立即查询一次”的行为。
+        _lastRefreshed = 0f;
         _serverQueryRoutine = Fika.Core.Il2CppCoroutineExtensions.StartCoroutine(this, ServerQuery());
     }
 
     private void AutoRefresh()
     {
-        _matches = FikaRequestHandler.LocationRaids(RaidSettings);
-
-        _lastRefreshed = Time.time;
-
-        RefreshUI();
+        BeginLocationRaidsRequest();
     }
 
     private void ManualRefresh()
     {
         Singleton<GUISounds>.Instance.PlayUISound(EUISoundType.ButtonClick);
-        _matches = FikaRequestHandler.LocationRaids(RaidSettings);
+        if (_locationRaidsInFlight)
+        {
+            return;
+        }
 
+        BeginLocationRaidsRequest();
+    }
+
+    private void BeginLocationRaidsRequest()
+    {
+        if (_locationRaidsInFlight)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _locationRaidsCts = cts;
+        _locationRaidsRequestId++;
+
+        try
+        {
+            // 真正的异步请求：主线程只在这里发起，完成后由 Update 轮询刷新 UI。
+            _locationRaidsTask = FikaRequestHandler.LocationRaidsAsync(RaidSettings, cts.Token);
+        }
+        catch (Exception exception)
+        {
+            FikaGlobals.LogWarning($"[MatchMakerUI] the server list could not be refreshed: {exception}");
+            cts.Dispose();
+            _locationRaidsCts = null;
+            return;
+        }
+
+        _locationRaidsInFlight = true;
+    }
+
+    /// <summary>
+    /// 在主线程轮询在途的大厅列表请求。失败时保留上一份列表并允许
+    /// 下一轮重试；已被取消/被新请求取代的旧应答直接丢弃。
+    /// </summary>
+    private void PollLocationRaids()
+    {
+        if (!_locationRaidsInFlight)
+        {
+            return;
+        }
+
+        var task = _locationRaidsTask;
+        if (task is null || !task.IsCompleted)
+        {
+            return;
+        }
+
+        var requestId = _locationRaidsRequestId;
+
+        _locationRaidsInFlight = false;
+        _locationRaidsTask = null;
+
+        var cts = _locationRaidsCts;
+        _locationRaidsCts = null;
+        if (cts != null)
+        {
+            cts.Dispose();
+        }
+
+        if (requestId != _locationRaidsRequestId)
+        {
+            // 过期应答。
+            return;
+        }
+
+        if (task.IsCanceled)
+        {
+            return;
+        }
+
+        if (task.IsFaulted)
+        {
+            var exception = task.Exception is null ? null : task.Exception.GetBaseException();
+            FikaGlobals.LogWarning($"[MatchMakerUI] the server list could not be refreshed: {exception}");
+            // 保持约 5 秒的重试节奏，并保留上一份列表。
+            _lastRefreshed = Time.time;
+            return;
+        }
+
+        _matches = task.Result;
         _lastRefreshed = Time.time;
-
         RefreshUI();
+    }
+
+    /// <summary>
+    /// 放弃在途的大厅列表请求（面板关闭/进入加载/销毁时）。
+    /// 先递增请求编号，使任何稍后完成的应答都被识别为过期。
+    /// </summary>
+    private void CancelLocationRaidsRequest()
+    {
+        _locationRaidsInFlight = false;
+        _locationRaidsRequestId++;
+
+        var task = _locationRaidsTask;
+        _locationRaidsTask = null;
+
+        var cts = _locationRaidsCts;
+        _locationRaidsCts = null;
+        if (cts != null)
+        {
+            try
+            {
+                cts.Cancel();
+            }
+            catch (Exception)
+            {
+            }
+
+            cts.Dispose();
+        }
+
+        if (task != null)
+        {
+            // 被丢弃的传输仍可能失败；观察它，避免未观察异常的噪音。
+            _ = task.ContinueWith(completed => { _ = completed.Exception; }, CancellationToken.None,
+                TaskContinuationOptions.OnlyOnFaulted, TaskScheduler.Default);
+        }
     }
 
     public static Task<bool> JoinMatch(string profileId, string serverId, Button button) =>
@@ -565,16 +715,134 @@ public class MatchMakerUIScript : MonoBehaviour
             return;
         }
 
-        if (_matchesListObjects != null)
+        var signature = MatchesSignature(_matches);
+        var visibleCount = CountVisibleMatches(_matches);
+        var rebuild = signature != _lastMatchesSignature || _matchesListObjects.Count != visibleCount
+            || _matchRows.Count != visibleCount;
+
+        if (!rebuild)
         {
-            // 清理旧对象
+            foreach (var row in _matchRows)
+            {
+                if (row.Server == null)
+                {
+                    rebuild = true;
+                    break;
+                }
+            }
+        }
+
+        if (rebuild)
+        {
+            // 清理旧对象（列表必须一并清空，否则会随会话线性增长）
             foreach (var match in _matchesListObjects)
             {
                 Destroy(match);
             }
+            _matchesListObjects.Clear();
+            _matchRows.Clear();
+            _lastMatchesSignature = signature;
+
+            // 创建大厅列表
+            for (var i = 0; i < _matches.Length; ++i)
+            {
+                var entry = _matches[i];
+
+                if (entry.ServerId == _profileId)
+                {
+                    continue;
+                }
+
+                // 服务器对象
+                var server = Instantiate(_fikaMatchMakerUi.RaidGroupDefaultToClone.Value, _fikaMatchMakerUi.RaidGroupDefaultToClone.Value.transform.parent);
+                FikaFontRepair.RepairHierarchy(server);
+                server.SetActive(true);
+                _matchesListObjects.Add(server);
+
+                server.name = entry.ServerId;
+
+                // 玩家 scav 可能走进一个已经在运行的 PMC raid。
+                // 这种加入会在运行过程中采用主机的位置和世界时钟，
+                // 并以 scav 身份生成，因此它从不属于主机的小组。
+                var scavLateJoin = RaidSettings.Side == ESideType.Savage && entry.Side == ESideType.Pmc;
+
+                var row = new MatchRow
+                {
+                    Server = server,
+                    Image = server.GetComponent<Image>()
+                };
+                if (row.Image != null)
+                {
+                    row.InitialImageColor = row.Image.color;
+                }
+
+                // 玩家标签
+                var playerLabel = FindChildByName(server.transform, "PlayerLabel");
+                if (playerLabel != null)
+                {
+                    playerLabel.name = "PlayerLabel" + i;
+                    row.PlayerText = playerLabel.GetComponentInChildren<TextMeshProUGUI>();
+                    if (row.PlayerText != null)
+                    {
+                        row.PlayerText.SetText(entry.HostUsername);
+                    }
+                }
+
+                // 玩家数量标签
+                var playerCountLabel = FindChildByName(server.transform, "PlayerCountLabel");
+                if (playerCountLabel != null)
+                {
+                    playerCountLabel.name = "PlayerCountLabel" + i;
+                    row.PlayerCountText = playerCountLabel.GetComponentInChildren<TextMeshProUGUI>();
+                    if (row.PlayerCountText != null)
+                    {
+                        var playerCount = entry.IsHeadless ? entry.PlayerCount - 1 : entry.PlayerCount;
+                        row.PlayerCountText.SetFormattedText("{0}", playerCount);
+                    }
+                }
+
+                // 玩家加入按钮
+                var joinButton = FindChildByName(server.transform, "JoinButton");
+                if (joinButton != null)
+                {
+                    joinButton.name = "JoinButton" + i;
+                    row.JoinButton = joinButton;
+                    row.Button = joinButton.GetComponent<Button>();
+                }
+
+                if (row.Button != null)
+                {
+                    row.InitialButtonEnabled = row.Button.enabled;
+                    var button = row.Button;
+                    button.onClick.AddListener(() => RunLobbyAction(async () =>
+                    {
+                        if (_fikaMatchMakerUi.DediSelection.Value.activeSelf)
+                        {
+                            _fikaMatchMakerUi.DediSelection.Value.SetActive(false);
+                        }
+
+                        Singleton<GUISounds>.Instance.PlayUISound(EUISoundType.ButtonClick);
+                        FikaBackendUtils.HostLocationId = entry.Location;
+                        ToggleLoading(true);
+                        var success = await JoinMatchCore(_profileId, server.name, button, scavLateJoin,
+                            CancellationToken.None);
+                        if (success)
+                        {
+                            AcceptButton.OnClick.Invoke();
+                            return;
+                        }
+                        ToggleLoading(false);
+                    }));
+                }
+
+                _matchRows.Add(row);
+                ApplyRowState(row, entry);
+            }
+            return;
         }
 
-        // 创建大厅列表
+        // 名单签名没有变化：保留现有行，只更新文本与按钮状态。
+        var rowIndex = 0;
         for (var i = 0; i < _matches.Length; ++i)
         {
             var entry = _matches[i];
@@ -584,174 +852,268 @@ public class MatchMakerUIScript : MonoBehaviour
                 continue;
             }
 
-            // 服务器对象
-            var server = Instantiate(_fikaMatchMakerUi.RaidGroupDefaultToClone.Value, _fikaMatchMakerUi.RaidGroupDefaultToClone.Value.transform.parent);
-            FikaFontRepair.RepairHierarchy(server);
-            server.SetActive(true);
-            _matchesListObjects.Add(server);
-
-            server.name = entry.ServerId;
-
-            // 玩家 scav 可能走进一个已经在运行的 PMC raid。
-            // 这种加入会在运行过程中采用主机的位置和世界时钟，
-            // 并以 scav 身份生成，因此它从不属于主机的小组。
-            var scavLateJoin = RaidSettings.Side == ESideType.Savage && entry.Side == ESideType.Pmc;
-
-            // 玩家标签
-            var playerLabel = GameObject.Find("PlayerLabel");
-            playerLabel.name = "PlayerLabel" + i;
-            var sessionName = entry.HostUsername;
-            playerLabel.GetComponentInChildren<TextMeshProUGUI>().SetText(sessionName);
-
-            // 玩家数量标签
-            var playerCountLabel = GameObject.Find("PlayerCountLabel");
-            playerCountLabel.name = "PlayerCountLabel" + i;
-            var playerCount = entry.IsHeadless ? entry.PlayerCount - 1 : entry.PlayerCount;
-            playerCountLabel.GetComponentInChildren<TextMeshProUGUI>().SetFormattedText("{0}", playerCount);
-
-            // 玩家加入按钮
-            var joinButton = GameObject.Find("JoinButton");
-            joinButton.name = "JoinButton" + i;
-            var button = joinButton.GetComponent<Button>();
-            button.onClick.AddListener(() => RunLobbyAction(async () =>
+            if (rowIndex >= _matchRows.Count)
             {
-                if (_fikaMatchMakerUi.DediSelection.Value.activeSelf)
-                {
-                    _fikaMatchMakerUi.DediSelection.Value.SetActive(false);
-                }
+                break;
+            }
 
-                Singleton<GUISounds>.Instance.PlayUISound(EUISoundType.ButtonClick);
-                FikaBackendUtils.HostLocationId = entry.Location;
-                ToggleLoading(true);
-                var success = await JoinMatchCore(_profileId, server.name, button, scavLateJoin,
-                    CancellationToken.None);
-                if (success)
-                {
-                    AcceptButton.OnClick.Invoke();
-                    return;
-                }
-                ToggleLoading(false);
-            }));
-
-            HoverTooltipArea tooltipArea;
-            var image = server.GetComponent<Image>();
-
-            if (RaidSettings.LocationId != entry.Location && !(RaidSettings.LocationId.StartsWith("sandbox", StringComparison.OrdinalIgnoreCase) &&
-                entry.Location.StartsWith("sandbox", StringComparison.OrdinalIgnoreCase)))
+            var row = _matchRows[rowIndex++];
+            if (row.Server == null)
             {
-                button.enabled = false;
-                if (image != null)
-                {
-                    image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
-                }
-
-                tooltipArea = joinButton.GetOrAddComponent<HoverTooltipArea>();
-                tooltipArea.enabled = true;
-                tooltipArea.SetMessageText(string.Format(LocaleUtils.UI_CANNOT_JOIN_RAID_OTHER_MAP.Localized(),
-                    ColorizeText(EColor.BLUE, entry.Location.Localized())));
-
                 continue;
             }
 
-            if (!scavLateJoin && RaidSettings.SelectedDateTime != entry.Time)
+            if (row.PlayerText != null)
             {
-                button.enabled = false;
-                if (image != null)
-                {
-                    image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
-                }
-
-                tooltipArea = joinButton.GetOrAddComponent<HoverTooltipArea>();
-                tooltipArea.enabled = true;
-                tooltipArea.SetMessageText(LocaleUtils.UI_CANNOT_JOIN_RAID_OTHER_TIME.Localized());
-
-                continue;
+                row.PlayerText.SetText(entry.HostUsername);
             }
 
-            if (!scavLateJoin && RaidSettings.Side != entry.Side)
+            if (row.PlayerCountText != null)
             {
-                var errorText = "ERROR";
-                if (RaidSettings.Side == ESideType.Pmc)
-                {
-                    errorText = LocaleUtils.UI_CANNOT_JOIN_RAID_SCAV_AS_PMC.Localized();
-                }
-                else if (RaidSettings.Side == ESideType.Savage)
-                {
-                    errorText = LocaleUtils.UI_CANNOT_JOIN_RAID_PMC_AS_SCAV.Localized();
-                }
-
-                button.enabled = false;
-                if (image != null)
-                {
-                    image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
-                }
-
-                tooltipArea = joinButton.GetOrAddComponent<HoverTooltipArea>();
-                tooltipArea.enabled = true;
-                tooltipArea.SetMessageText(errorText);
-
-                continue;
+                var playerCount = entry.IsHeadless ? entry.PlayerCount - 1 : entry.PlayerCount;
+                row.PlayerCountText.SetFormattedText("{0}", playerCount);
             }
 
-            switch (entry.Status)
+            ApplyRowState(row, entry);
+        }
+    }
+
+    /// <summary>
+    /// 按当前 RaidSettings 与大厅条目设置加入按钮的可用性、颜色与
+    /// tooltip。整行新建与保留行刷新共用这段逻辑，语义与原来每轮重建时一致。
+    /// </summary>
+    private void ApplyRowState(MatchRow row, LobbyEntry entry)
+    {
+        var button = row.Button;
+        var joinButton = row.JoinButton;
+        if (button == null || joinButton == null)
+        {
+            return;
+        }
+
+        // 每次刷新都从该行的初始状态开始，效果与整行重建一致。
+        button.enabled = row.InitialButtonEnabled;
+        if (row.Image != null)
+        {
+            row.Image.color = row.InitialImageColor;
+        }
+
+        var scavLateJoin = RaidSettings.Side == ESideType.Savage && entry.Side == ESideType.Pmc;
+        var image = row.Image;
+        var joinButtonObject = joinButton.gameObject;
+        HoverTooltipArea tooltipArea;
+
+        if (RaidSettings.LocationId != entry.Location && !(RaidSettings.LocationId.StartsWith("sandbox", StringComparison.OrdinalIgnoreCase) &&
+            entry.Location.StartsWith("sandbox", StringComparison.OrdinalIgnoreCase)))
+        {
+            button.enabled = false;
+            if (image != null)
             {
-                case LobbyEntry.ELobbyStatus.LOADING:
-                    {
-                        button.enabled = false;
-                        if (image != null)
-                        {
-                            image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
-                        }
+                image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
+            }
 
-                        tooltipArea = joinButton.GetOrAddComponent<HoverTooltipArea>();
-                        tooltipArea.enabled = true;
-                        tooltipArea.SetMessageText(LocaleUtils.UI_HOST_STILL_LOADING.Localized());
-                    }
-                    break;
-                case LobbyEntry.ELobbyStatus.IN_GAME:
-                    if (scavLateJoin)
-                    {
-                        // 玩家 scav 按设计可以加入正在运行的 raid。
-                        tooltipArea = joinButton.GetOrAddComponent<HoverTooltipArea>();
-                        tooltipArea.enabled = true;
-                        tooltipArea.SetMessageText(LocaleUtils.UI_JOIN_RAID.Localized());
-                        break;
-                    }
+            tooltipArea = joinButtonObject.GetOrAddComponent<HoverTooltipArea>();
+            tooltipArea.enabled = true;
+            tooltipArea.SetMessageText(string.Format(LocaleUtils.UI_CANNOT_JOIN_RAID_OTHER_MAP.Localized(),
+                ColorizeText(EColor.BLUE, entry.Location.Localized())));
+            return;
+        }
 
-                    // 已经在运行的 raid 无法再次进入：本客户端
-                    // 留下的角色会留在主机处，与原生断线处理所做的
-                    // 完全一致。重新加入它属于已被移除的断线重连功能。
+        if (!scavLateJoin && RaidSettings.SelectedDateTime != entry.Time)
+        {
+            button.enabled = false;
+            if (image != null)
+            {
+                image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
+            }
+
+            tooltipArea = joinButtonObject.GetOrAddComponent<HoverTooltipArea>();
+            tooltipArea.enabled = true;
+            tooltipArea.SetMessageText(LocaleUtils.UI_CANNOT_JOIN_RAID_OTHER_TIME.Localized());
+            return;
+        }
+
+        if (!scavLateJoin && RaidSettings.Side != entry.Side)
+        {
+            var errorText = "ERROR";
+            if (RaidSettings.Side == ESideType.Pmc)
+            {
+                errorText = LocaleUtils.UI_CANNOT_JOIN_RAID_SCAV_AS_PMC.Localized();
+            }
+            else if (RaidSettings.Side == ESideType.Savage)
+            {
+                errorText = LocaleUtils.UI_CANNOT_JOIN_RAID_PMC_AS_SCAV.Localized();
+            }
+
+            button.enabled = false;
+            if (image != null)
+            {
+                image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
+            }
+
+            tooltipArea = joinButtonObject.GetOrAddComponent<HoverTooltipArea>();
+            tooltipArea.enabled = true;
+            tooltipArea.SetMessageText(errorText);
+            return;
+        }
+
+        switch (entry.Status)
+        {
+            case LobbyEntry.ELobbyStatus.LOADING:
+                {
                     button.enabled = false;
                     if (image != null)
                     {
                         image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
                     }
 
-                    tooltipArea = joinButton.GetOrAddComponent<HoverTooltipArea>();
+                    tooltipArea = joinButtonObject.GetOrAddComponent<HoverTooltipArea>();
                     tooltipArea.enabled = true;
-                    tooltipArea.SetMessageText(LocaleUtils.UI_RAID_IN_PROGRESS.Localized());
-                    break;
-                case LobbyEntry.ELobbyStatus.COMPLETE:
-                    tooltipArea = joinButton.GetOrAddComponent<HoverTooltipArea>();
+                    tooltipArea.SetMessageText(LocaleUtils.UI_HOST_STILL_LOADING.Localized());
+                }
+                break;
+            case LobbyEntry.ELobbyStatus.IN_GAME:
+                if (scavLateJoin)
+                {
+                    // 玩家 scav 按设计可以加入正在运行的 raid。
+                    tooltipArea = joinButtonObject.GetOrAddComponent<HoverTooltipArea>();
                     tooltipArea.enabled = true;
                     tooltipArea.SetMessageText(LocaleUtils.UI_JOIN_RAID.Localized());
                     break;
+                }
+
+                // 已经在运行的 raid 无法再次进入：本客户端
+                // 留下的角色会留在主机处，与原生断线处理所做的
+                // 完全一致。重新加入它属于已被移除的断线重连功能。
+                button.enabled = false;
+                if (image != null)
+                {
+                    image.color = new(0.5f, image.color.g / 2, image.color.b / 2, 0.75f);
+                }
+
+                tooltipArea = joinButtonObject.GetOrAddComponent<HoverTooltipArea>();
+                tooltipArea.enabled = true;
+                tooltipArea.SetMessageText(LocaleUtils.UI_RAID_IN_PROGRESS.Localized());
+                break;
+            case LobbyEntry.ELobbyStatus.COMPLETE:
+                tooltipArea = joinButtonObject.GetOrAddComponent<HoverTooltipArea>();
+                tooltipArea.enabled = true;
+                tooltipArea.SetMessageText(LocaleUtils.UI_JOIN_RAID.Localized());
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 大厅名单的稳定标识：顺序、ServerId 以及所有影响行显示/按钮状态的
+    /// 条目字段，外加决定 Join 回调语义的 RaidSettings 字段。未变化时
+    /// 保留现有行，不再每 5 秒销毁重建全部行。
+    /// </summary>
+    private string MatchesSignature(LobbyEntry[] matches)
+    {
+        if (matches == null || matches.Length == 0)
+        {
+            return "0";
+        }
+
+        var hash = 2166136261u;
+        var count = 0;
+        foreach (var entry in matches)
+        {
+            if (entry.ServerId == _profileId)
+            {
+                continue;
+            }
+
+            count++;
+            HashSignaturePart(ref hash, entry.ServerId);
+            HashSignaturePart(ref hash, entry.HostUsername);
+            HashSignaturePart(ref hash, entry.PlayerCount.ToString());
+            HashSignaturePart(ref hash, ((int)entry.Status).ToString());
+            HashSignaturePart(ref hash, entry.Location);
+            HashSignaturePart(ref hash, ((int)entry.Side).ToString());
+            HashSignaturePart(ref hash, ((int)entry.Time).ToString());
+            HashSignaturePart(ref hash, entry.IsHeadless ? "1" : "0");
+        }
+
+        HashSignaturePart(ref hash, ((int)RaidSettings.Side).ToString());
+        HashSignaturePart(ref hash, RaidSettings.LocationId);
+        HashSignaturePart(ref hash, ((int)RaidSettings.SelectedDateTime).ToString());
+        return count.ToString() + ":" + hash.ToString("X8");
+    }
+
+    private static void HashSignaturePart(ref uint hash, string value)
+    {
+        if (value != null)
+        {
+            foreach (var character in value)
+            {
+                hash = (hash ^ (uint)character) * 16777619u;
             }
         }
+
+        hash = (hash ^ 0x1Fu) * 16777619u;
+    }
+
+    private int CountVisibleMatches(LobbyEntry[] matches)
+    {
+        var count = 0;
+        if (matches == null)
+        {
+            return count;
+        }
+
+        for (var i = 0; i < matches.Length; ++i)
+        {
+            if (matches[i].ServerId != _profileId)
+            {
+                count++;
+            }
+        }
+
+        return count;
+    }
+
+    /// <summary>
+    /// 只在给定大厅行内部查找子物体，替代原来的全场景 GameObject.Find。
+    /// 先查直接子级，再递归，兼容 prefab 把标签藏在嵌套层级里的情况。
+    /// </summary>
+    private static Transform FindChildByName(Transform root, string name)
+    {
+        if (root == null)
+        {
+            return null;
+        }
+
+        var direct = root.Find(name);
+        if (direct != null)
+        {
+            return direct;
+        }
+
+        for (var i = 0; i < root.childCount; i++)
+        {
+            var found = FindChildByName(root.GetChild(i), name);
+            if (found != null)
+            {
+                return found;
+            }
+        }
+
+        return null;
     }
 
     public IEnumerator ServerQuery()
     {
         while (!_stopQuery)
         {
-            AutoRefresh();
-
-            while (Time.time < _lastRefreshed + 5)
+            // 保持原来的 5 秒节奏（以上一份结果到达的时间计时）；
+            // 请求在途时不堆叠，结果由 Update 在主线程轮询取回。
+            if (!_locationRaidsInFlight && (_lastRefreshed <= 0f || Time.time >= _lastRefreshed + 5))
             {
-                yield return null;
+                AutoRefresh();
             }
+
+            yield return null;
         }
     }
 }
-
-

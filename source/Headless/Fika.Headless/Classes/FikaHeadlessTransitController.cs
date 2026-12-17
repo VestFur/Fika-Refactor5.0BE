@@ -110,8 +110,8 @@ public class FikaHeadlessTransitController : TransitController
     private int _lastBroadcastSecond = -1;
     /// <summary>倒计时代号：上一场突袭的旧异步时钟会在下一步停下。</summary>
     private int _countdownGeneration;
-    /// <summary>当本控制器的倒计时时钟运行时为 true。</summary>
-    private bool _countdownLoopRunning;
+    /// <summary>当前拥有倒计时时钟的代号；-1 表示没有循环在运行。</summary>
+    private int _countdownLoopGeneration = -1;
     /// <summary>最近一次原生 Transit 调用的 hash、keys 与玩家数，供本主机自己发出的转移复用。</summary>
     private string _lastTransitHash;
     private Il2CppSystem.Collections.Generic.Dictionary<string, ProfileKey> _lastTransitKeys;
@@ -923,9 +923,12 @@ public class FikaHeadlessTransitController : TransitController
     /// </summary>
     private void StartCountdownLoop()
     {
-        if (_countdownLoopRunning) return;
-        _countdownLoopRunning = true;
         var generation = _countdownGeneration;
+        // 时钟按代号归属：旧代号的循环可能还在 250ms 的等待里，
+        // 新的 BeginCountdown 必须能启动自己的循环；旧循环退出时
+        // 也不得清掉新循环的标记。
+        if (_countdownLoopGeneration == generation) return;
+        _countdownLoopGeneration = generation;
         MainThreadDispatcher.RunAsync(async () =>
         {
             try
@@ -945,7 +948,8 @@ public class FikaHeadlessTransitController : TransitController
                             }
             finally
             {
-                _countdownLoopRunning = false;
+                // 只清理属于本循环的代号，旧循环不得清除新循环的标记。
+                if (_countdownLoopGeneration == generation) _countdownLoopGeneration = -1;
             }
         }).Forget();
     }
@@ -1764,12 +1768,37 @@ public class FikaHeadlessTransitController : TransitController
         }
         else
         {
-            while (coopHandler.HumanPlayers.Exists(player =>
-                !player.IsYourPlayer && player.HealthController?.IsAlive == true &&
-                !_transittedPlayers.Contains(player.RaidId) &&
-                !coopHandler.ExtractedPlayers.Contains(player.NetId)))
+            // 与可玩主机一致：已掉线的玩家不再算作等待对象。
+            // 另外给等待设上限，避免卡住的玩家让专用主机永远停留在转移
+            // 等待里；超时后记录仍未离开的玩家并继续停止本局。
+            const int maxWaitSeconds = 120;
+            var waitedSeconds = 0;
+            bool IsWaiting(FikaPlayer player)
             {
+                return !player.IsYourPlayer && player.HealthController?.IsAlive == true &&
+                    !TransitDropouts.IsDropped(player) &&
+                    !_transittedPlayers.Contains(player.RaidId) &&
+                    !coopHandler.ExtractedPlayers.Contains(player.NetId);
+            }
+
+            while (coopHandler.HumanPlayers.Exists(IsWaiting))
+            {
+                if (waitedSeconds >= maxWaitSeconds)
+                {
+                    var stuck = new System.Text.StringBuilder();
+                    foreach (var humanPlayer in coopHandler.HumanPlayers)
+                    {
+                        if (humanPlayer == null || !IsWaiting(humanPlayer)) continue;
+                        if (stuck.Length > 0) stuck.Append(',');
+                        stuck.Append(humanPlayer.ProfileId);
+                    }
+
+                    FikaGlobals.LogWarning($"[TransitDiag] Headless extract wait timed out after {maxWaitSeconds}s; still in raid: {stuck}");
+                    break;
+                }
+
                 await Task.Delay(1000);
+                waitedSeconds++;
             }
         }
 
@@ -1895,4 +1924,3 @@ public class FikaHeadlessTransitController : TransitController
         EnablePoints(true);
     }
 }
-

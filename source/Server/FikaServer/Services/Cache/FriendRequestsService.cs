@@ -1,4 +1,4 @@
-﻿using FikaServer.Models.Fika.Config;
+using FikaServer.Models.Fika.Config;
 using FikaServer.Models.Fika.Dialog;
 using SPTarkov.Common.Models.Logging;
 using SPTarkov.DI.Annotations;
@@ -29,8 +29,11 @@ public class FriendRequestsService(
     private readonly string _friendRequestsFullPath = fikaPaths.DatabasePath;
     private List<FriendRequestListResponse> _friendRequests = [];
 
+    private const int SaveDebounceMilliseconds = 300;
     private readonly Lock _listLock = new();
     private readonly SemaphoreSlim _saveLock = new(1, 1);
+    private readonly object _saveTimerLock = new();
+    private Timer? _saveTimer;
 
     public async Task OnPreLoad()
     {
@@ -79,28 +82,39 @@ public class FriendRequestsService(
         }
     }
 
-    public async Task AddFriendRequest(FriendRequestListResponse friendRequest)
+    public Task AddFriendRequest(FriendRequestListResponse friendRequest)
     {
         lock (_listLock)
         {
             _friendRequests.Add(friendRequest);
         }
 
-        await SaveFriendRequests();
+        ScheduleSave();
+        return Task.CompletedTask;
     }
 
-    public async Task DeleteFriendRequest(FriendRequestListResponse friendRequest)
+    public Task DeleteFriendRequest(FriendRequestListResponse friendRequest)
+    {
+        RemoveFriendRequest(friendRequest);
+        return Task.CompletedTask;
+    }
+
+    /// <summary>
+    /// 同步移除好友请求并安排后台写盘（不等待磁盘 I/O）。
+    /// </summary>
+    public bool RemoveFriendRequest(FriendRequestListResponse friendRequest)
     {
         lock (_listLock)
         {
             if (!_friendRequests.Remove(friendRequest))
             {
                 logger.Error($"Unable to remove friend request {friendRequest.Id}");
-                return;
+                return false;
             }
         }
 
-        await SaveFriendRequests();
+        ScheduleSave();
+        return true;
     }
 
     /// <summary>
@@ -169,6 +183,33 @@ public class FriendRequestsService(
         finally
         {
             _saveLock.Release();
+        }
+    }
+
+    private void ScheduleSave()
+    {
+        lock (_saveTimerLock)
+        {
+            _saveTimer ??= new Timer(static state => ((FriendRequestsService)state!).FlushScheduled(), this,
+                Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
+            _saveTimer.Change(SaveDebounceMilliseconds, Timeout.Infinite);
+        }
+    }
+
+    private void FlushScheduled()
+    {
+        _ = FlushScheduledAsync();
+    }
+
+    private async Task FlushScheduledAsync()
+    {
+        try
+        {
+            await SaveFriendRequests();
+        }
+        catch (Exception exception)
+        {
+            logger.Error($"Failed to save friend requests: {exception.Message}", exception);
         }
     }
 }
